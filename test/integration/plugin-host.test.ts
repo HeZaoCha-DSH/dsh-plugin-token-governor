@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AgentModel, modelSelectionProjectionDefinition, type Agent, type ModelSelection, type PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition, CommandInvocation } from '@deepseek-ai/dsh-commands'
@@ -10,6 +14,21 @@ import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as governorPlugin from '../../src/index.js'
 import { resolveCappedEffort } from '../../src/plugin.js'
+
+let prevDshHome: string | undefined
+let isolatedDshHome: string
+
+beforeAll(() => {
+  prevDshHome = process.env.DSH_HOME
+  isolatedDshHome = mkdtempSync(join(tmpdir(), 'dsh-host-test-home-'))
+  process.env.DSH_HOME = isolatedDshHome
+})
+
+afterAll(() => {
+  if (prevDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prevDshHome
+  rmSync(isolatedDshHome, { recursive: true, force: true })
+})
 
 function createMockHost(services: Record<string, unknown> = {}, registerCommandsService = true) {
   const ctx = new Context()
@@ -757,5 +776,139 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     await govFiber.dispose()
     await storeFiber.dispose()
     await dataFiber.dispose()
+  })
+
+  it('serves /token-guard report [html|json|csv] and authenticated ctx.webServer live BI panel routes', async () => {
+    const webRoutes = new Map<string, (req: IncomingMessage, res: ServerResponse) => Promise<void> | void>()
+    let rejectAuth: { status: number; message: string } | undefined
+    const mockWebServer = {
+      register(route: { kind: string; path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void }) {
+        webRoutes.set(route.path, route.handler)
+        return () => {
+          webRoutes.delete(route.path)
+        }
+      },
+    }
+    const mockConn = {
+      requestRejection: () => rejectAuth,
+    }
+    const { ctx, registeredCommands } = createMockHost({
+      connection: mockConn,
+    })
+    ctx.provide('webServer')
+    ;(ctx as unknown as { webServer: unknown }).webServer = mockWebServer
+    ctx.provide('connection')
+    ;(ctx as unknown as { connection: unknown }).connection = mockConn
+
+    const fork = ctx.plugin(governorPlugin, {})
+    await fork.inertia
+    await new Promise((r) => setTimeout(r, 0))
+
+    const agent = makeAgent('sess-bi-live')
+    const signal = new AbortController().signal
+    ctx.emit('session/event', agent.session, {
+      seq: 1 as SessionSeq,
+      time: Date.now(),
+      type: 'assistant/message',
+      data: { turn: 1, usage: { inputTokens: 2000, cacheReadTokens: 30_000, outputTokens: 500, totalTokens: 32_500 } },
+    } as unknown as SessionEvent)
+
+    // 1. /token-guard report html | json | csv | invalid
+    const cmd = registeredCommands.get('token-guard')!
+    const rHtml = await cmd.handler({ commandId: 'r1' as CommandInvocation['commandId'], agent, rawInput: 'report', attachments: [], signal })
+    expect(rHtml).toEqual({ kind: 'success', text: expect.stringContaining('bi-report.html') })
+
+    const rJson = await cmd.handler({ commandId: 'r2' as CommandInvocation['commandId'], agent, rawInput: 'report json', attachments: [], signal })
+    expect(rJson).toEqual({ kind: 'success', text: expect.stringContaining('bi-report.json') })
+
+    const rCsv = await cmd.handler({ commandId: 'r3' as CommandInvocation['commandId'], agent, rawInput: 'report csv', attachments: [], signal })
+    expect(rCsv).toEqual({ kind: 'success', text: expect.stringContaining('bi-report.csv') })
+
+    const rBad = await cmd.handler({ commandId: 'r4' as CommandInvocation['commandId'], agent, rawInput: 'report pdf', attachments: [], signal })
+    expect(rBad.kind).toBe('error')
+
+    // 2. ctx.webServer live BI routes + auth/method guards
+    expect(webRoutes.has('/token-governor')).toBe(true)
+    expect(webRoutes.has('/token-governor/api/summary')).toBe(true)
+    expect(webRoutes.has('/token-governor/api/export.csv')).toBe(true)
+
+    const callRoute = async (path: string, method = 'GET') => {
+      const headers: Record<string, string> = {}
+      let body = ''
+      const res = {
+        statusCode: 0,
+        setHeader: (k: string, v: string) => {
+          headers[k.toLowerCase()] = v
+        },
+        end: (chunk?: string) => {
+          if (chunk !== undefined) body += chunk
+        },
+      } as unknown as ServerResponse
+      await webRoutes.get(path)!({ method, url: path, headers: {} } as unknown as IncomingMessage, res)
+      return { statusCode: res.statusCode, headers, body }
+    }
+
+    // Concurrent GET requests coalesce via single-flight + hit 15s TTL cache
+    const [htmlRes, jsonRes] = await Promise.all([
+      callRoute('/token-governor'),
+      callRoute('/token-governor/api/summary'),
+    ])
+    expect(htmlRes.statusCode).toBe(200)
+    expect(htmlRes.headers['x-content-type-options']).toBe('nosniff')
+    expect(htmlRes.headers['content-security-policy']).toContain("script-src 'nonce-")
+    expect(htmlRes.headers['content-security-policy']).toContain("frame-ancestors 'none'")
+    expect(htmlRes.body).toContain('<!DOCTYPE html>')
+
+    expect(jsonRes.statusCode).toBe(200)
+    expect(JSON.parse(jsonRes.body).overall.sessions).toBeGreaterThanOrEqual(1)
+
+    const csvRes = await callRoute('/token-governor/api/export.csv')
+    expect(csvRes.statusCode).toBe(200)
+    expect(csvRes.body).toContain('sess-bi-live')
+
+    const postRes = await callRoute('/token-governor', 'POST')
+    expect(postRes.statusCode).toBe(405)
+
+    // HEAD requests return 200 with empty body
+    expect((await callRoute('/token-governor', 'HEAD')).body).toBe('')
+    expect((await callRoute('/token-governor/api/summary', 'HEAD')).body).toBe('')
+    expect((await callRoute('/token-governor/api/export.csv', 'HEAD')).body).toBe('')
+
+    rejectAuth = { status: 401, message: 'Auth required' }
+    const unauthRes = await callRoute('/token-governor/api/summary')
+    expect(unauthRes.statusCode).toBe(401)
+
+    ;(rejectAuth as unknown) = { status: 401 }
+    expect((await callRoute('/token-governor/api/summary')).body).toBe('Unauthorized')
+
+    ;(rejectAuth as unknown) = 403
+    const forbiddenRes = await callRoute('/token-governor')
+    expect(forbiddenRes.statusCode).toBe(403)
+
+    // Fail-closed 503 when connection service loses requestRejection
+    ;(mockConn as { requestRejection?: unknown }).requestRejection = undefined
+    const noAuthRes = await callRoute('/token-governor')
+    expect(noAuthRes.statusCode).toBe(503)
+
+    // Restore auth and verify wrapHandler returns 500 cleanly if response header/rendering throws
+    mockConn.requestRejection = () => undefined
+    const throwingRes = {
+      statusCode: 0,
+      headersSent: false,
+      setHeader() {
+        throw new Error('socket reset')
+      },
+      end: vi.fn(),
+    } as unknown as ServerResponse
+    await webRoutes.get('/token-governor')!({ method: 'GET', url: '/token-governor', headers: {} } as unknown as IncomingMessage, throwingRes)
+    expect(throwingRes.statusCode).toBe(500)
+
+    await fork.dispose()
+    expect(webRoutes.size).toBe(0)
+
+    // Verify ledgerPath: 'off' disables persistent store cleanly
+    const noLedgerFork = ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await noLedgerFork.inertia
+    await noLedgerFork.dispose()
   })
 })

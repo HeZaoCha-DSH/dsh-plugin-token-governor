@@ -1,0 +1,201 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { afterEach, describe, expect, it } from 'vitest'
+import { buildBiReport, estimateCostUsd, renderBiCsv, renderBiHtml, DEFAULT_PRICING } from '../../src/bi.js'
+import { PersistentLedgerStore } from '../../src/ledger-store.js'
+import { TelemetryLedger } from '../../src/telemetry.js'
+
+const tempDirs: string[] = []
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+describe('BI session-log scanner, Before/After analytics, HTML dashboard, and safe CSV export', () => {
+  it('computes dual-currency cost estimates accurately', () => {
+    const cost = estimateCostUsd(1_000_000, 10_000_000, 0, 1_000_000, DEFAULT_PRICING)
+    // 0.28 + 10*0.028 + 0.42 = 0.98 USD
+    expect(cost).toBeCloseTo(0.98, 4)
+  })
+
+  it('scans .jsonl.zstd and .jsonl logs, tolerates corrupt files, computes Before/After deltas, and renders XSS/formula-safe HTML & CSV', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-bi-test-'))
+    tempDirs.push(root)
+    const sessionsDir = join(root, 'sessions')
+    const subDir1 = join(sessionsDir, 'ws-a', 'sess-before-1')
+    const subDir2 = join(sessionsDir, 'ws-b', 'sess-after-1')
+    const subDir3 = join(sessionsDir, 'ws-c', 'sess-corrupt')
+    await mkdir(subDir1, { recursive: true })
+    await mkdir(subDir2, { recursive: true })
+    await mkdir(subDir3, { recursive: true })
+
+    // 1. Baseline (Before) MULTI-FRAME concatenated .jsonl.zstd session (3 separate zstd frames, matching real DSH v4 logs!)
+    const frame1 = zstdCompressSync(
+      Buffer.from(
+        `${JSON.stringify({
+          type: 'session',
+          version: 4,
+          id: 'sess-before-1',
+          createdAt: Date.parse('2026-12-10T10:00:00Z'),
+          cwd: ' =CMD|"/C calc"!A0', // leading space + CSV formula injection test!
+          origin: 'subagent',
+          delegationDepth: 1,
+        })}\n`,
+        'utf8',
+      ),
+    )
+    const frame2 = zstdCompressSync(
+      Buffer.from(
+        `${JSON.stringify({
+          seq: 1,
+          time: Date.parse('2026-12-10T10:01:00Z'),
+          type: 'assistant/message',
+          data: { usage: { inputTokens: 20_000, cacheReadTokens: 270_000, outputTokens: 10_000, totalTokens: 300_000 } },
+        })}\n`,
+        'utf8',
+      ),
+    )
+    const frame3 = zstdCompressSync(
+      Buffer.from(
+        `${JSON.stringify({
+          seq: 2,
+          time: Date.parse('2026-12-10T10:02:00Z'),
+          type: 'assistant/message',
+          data: { usage: { promptTokens: 340_000, cachedInputTokens: 300_000, completionTokens: 10_000 } },
+        })}\n`,
+        'utf8',
+      ),
+    )
+    await writeFile(join(subDir1, 'session.v4.jsonl.zstd'), Buffer.concat([frame1, frame2, frame3]))
+
+    // 2. Governed (After) plain .jsonl session with lower avg tok/call (120K) and XSS probe in workspace
+    const afterLines = [
+      JSON.stringify({
+        type: 'session',
+        version: 4,
+        id: 'sess-after-1',
+        createdAt: Date.parse('2026-12-19T12:00:00Z'),
+        cwd: '</script><script>alert(1)</script>',
+        origin: 'subagent',
+        delegationDepth: 1,
+      }),
+      JSON.stringify({
+        seq: 1,
+        time: Date.parse('2026-12-19T12:01:00Z'),
+        type: 'assistant/message',
+        data: { usage: { inputTokens: 8_000, cacheReadTokens: 110_000, outputTokens: 2_000, totalTokens: 120_000 } },
+      }),
+    ].join('\n')
+    await writeFile(join(subDir2, 'session.v4.jsonl'), afterLines, 'utf8')
+
+    // 3. Corrupt truncated .jsonl.zstd + 0-byte .jsonl.zstd + plain-text .zstd fallback -> all handled cleanly!
+    await writeFile(join(subDir3, 'broken.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0x00, 0x01]))
+    await writeFile(join(subDir3, 'empty.jsonl.zstd'), Buffer.alloc(0))
+    await writeFile(
+      join(subDir3, 'plain-ext.jsonl.zstd'),
+      `${JSON.stringify({ type: 'session', id: 'plain-zstd-s1', createdAt: Date.parse('2026-12-11T00:00:00Z') })}\n${JSON.stringify({ seq: 1, type: 'assistant/message', data: { usage: { inputTokens: 500, outputTokens: 100 } } })}\n`,
+      'utf8',
+    )
+
+    // 4. Persistent ledger record for sess-after-1 + live in-memory snapshot for sess-live-1
+    const ledgerPath = join(root, 'ledger.jsonl')
+    const store = new PersistentLedgerStore(ledgerPath)
+    const mem = new TelemetryLedger(16)
+    const afterStats = mem.getOrCreate('sess-after-1')
+    afterStats.isSubagent = true
+    afterStats.startedAt = Date.parse('2026-12-19T12:00:00Z')
+    afterStats.effortAdjustments = 1
+    mem.recordInlineSlice('sess-after-1', 64_000, true)
+    mem.recordProactiveCompaction('sess-after-1', 80_000)
+    mem.recordAssistantUsage(
+      'sess-after-1',
+      1,
+      { inputTokens: 8_000, cacheReadTokens: 110_000, outputTokens: 2_000, totalTokens: 120_000 },
+      0.3,
+      16_384,
+    )
+    store.enqueue(afterStats)
+    await store.flush()
+
+    const liveMem = new TelemetryLedger(8)
+    liveMem.recordProactivePrune('sess-live-1', 32_000)
+    liveMem.recordAssistantUsage(
+      'sess-live-1',
+      1,
+      { inputTokens: 5_000, cacheReadTokens: 50_000, outputTokens: 1_000, totalTokens: 56_000 },
+      0.3,
+      16_384,
+    )
+
+    const report = await buildBiReport({
+      sessionsDir,
+      ledgerPath,
+      liveSnapshots: liveMem.snapshotAll(),
+    })
+
+    expect(report.scannedFiles).toBe(5)
+    expect(report.skippedFiles).toBe(2)
+    expect(report.before.sessions).toBe(2)
+    expect(report.after.sessions).toBe(2)
+    expect(report.comparison.hasBaselineAndGoverned).toBe(true)
+    expect(report.comparison.avgTokensPerCallDeltaPct).toBeLessThan(-30)
+    expect(report.savingsBreakdown.totalCompoundedTokens).toBeGreaterThan(100_000)
+    expect(report.daily.length).toBeGreaterThanOrEqual(2)
+
+    // Second buildBiReport hits mtime+size incremental scan cache cleanly
+    const cachedReport = await buildBiReport({ sessionsDir, ledgerPath })
+    expect(cachedReport.overall.calls).toBe(report.overall.calls - 1)
+
+    // CSV formula-injection neutralization check (including leading space before '=')
+    const csv = renderBiCsv(report)
+    expect(csv).toContain("' =CMD|\"\"/C calc\"\"!A0")
+    expect(csv).toContain('sess-before-1')
+    expect(csv).toContain('sess-after-1')
+    expect(report.before.calls).toBe(3)
+    expect(report.topSessions.find((s) => s.sessionId === 'sess-before-1')?.calls).toBe(2) // proves frames 2 and 3 were BOTH decoded from multi-frame zstd!
+
+    // HTML XSS escaping, CSP nonce, & embedded JSON script-breakout protection check
+    const html = renderBiHtml(report, { scriptNonce: 'testnonce123' })
+    expect(html).toContain('<script nonce="testnonce123">')
+    expect(html).toContain('dsh-token-governor — Token Governance')
+    expect(html).not.toContain('</script><script>alert(1)</script>')
+    expect(html).toContain('\\u003c/script\\u003e')
+
+    // Exercise billion-scale fmtCompact, numeric since, and reverse-order daily sorting
+    const bigSession = [
+      'not-json-header',
+      JSON.stringify({
+        seq: 1,
+        time: Date.parse('2026-12-01T00:00:00Z'),
+        type: 'assistant/message',
+        data: { usage: { inputTokens: 1_200_000_000, cacheReadTokens: 0, outputTokens: 500_000 } },
+      }),
+    ].join('\n')
+    await writeFile(join(sessionsDir, 'giant.jsonl'), bigSession, 'utf8')
+    const report2 = await buildBiReport({
+      sessionsDir,
+      ledgerPath,
+      since: Date.parse('2026-12-19T00:00:00Z'),
+    })
+    expect(renderBiHtml(report2)).toContain('B')
+  })
+
+  it('handles empty directories gracefully without NaN or division by zero', async () => {
+    const emptyDir = await mkdtemp(join(tmpdir(), 'dsh-bi-empty-'))
+    tempDirs.push(emptyDir)
+    const report = await buildBiReport({
+      sessionsDir: emptyDir,
+      ledgerPath: null,
+      since: '2026-12-19T00:00:00Z',
+    })
+    expect(report.overall.sessions).toBe(0)
+    expect(report.comparison.hasBaselineAndGoverned).toBe(false)
+    expect(renderBiHtml(report)).toContain('No daily session usage data yet.')
+    expect(renderBiCsv(report).trim().split('\n')).toHaveLength(1)
+  })
+})

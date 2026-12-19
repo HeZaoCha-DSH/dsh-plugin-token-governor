@@ -38,6 +38,16 @@ export interface Config {
   cacheDropMinBaselineTokens: number
   /** Maximum active/recent session telemetry records retained in memory (LRU bound). */
   maxTrackedSessions: number
+  /** Path to append-only JSONL savings ledger ('' uses $DSH_HOME/data/token-governor/ledger.jsonl; 'off' disables). */
+  ledgerPath: string
+  /** Reference USD price per 1M uncached input tokens for BI cost estimation. */
+  pricingUncachedInputPerM: number
+  /** Reference USD price per 1M cached input read tokens for BI cost estimation. */
+  pricingCacheReadPerM: number
+  /** Reference USD price per 1M output tokens for BI cost estimation. */
+  pricingOutputPerM: number
+  /** USD to CNY exchange rate used in dual-currency BI reports. */
+  usdToCnyRate: number
 }
 
 export const DEFAULT_EXEMPT_TOOLS = ['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
@@ -60,6 +70,11 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   cacheDropRatioThreshold: Schema.number().min(0.05).max(1).default(0.3).description('判定 KV 缓存发生断崖跌落的相对跌幅比例（默认 0.3 即跌落超 30%）。'),
   cacheDropMinBaselineTokens: Schema.natural().default(16_384).description('判定 KV 缓存跌落所需的上一轮最小已缓存 Token 基线。'),
   maxTrackedSessions: Schema.natural().min(8).max(4096).default(256).description('内存中最多保留的会话遥测条目数（LRU 硬上限，防长驻内存增长）。'),
+  ledgerPath: Schema.string().default('').description('跨会话持久化节省账本 JSONL 路径（留空默认写入 $DSH_HOME/data/token-governor/ledger.jsonl，填 off 关闭持久化）。'),
+  pricingUncachedInputPerM: Schema.number().min(0).default(0.28).description('BI 成本估算参考单价：每百万未命中缓存输入 Token（USD）。'),
+  pricingCacheReadPerM: Schema.number().min(0).default(0.028).description('BI 成本估算参考单价：每百万命中缓存输入 Token（USD）。'),
+  pricingOutputPerM: Schema.number().min(0).default(0.42).description('BI 成本估算参考单价：每百万输出 Token（USD）。'),
+  usdToCnyRate: Schema.number().min(0.1).default(7.2).description('BI 报表双币种换算汇率（USD → CNY）。'),
 }) as unknown as Schema<Partial<Config>, Config>
 
 /** Fail fast at plugin mount when cross-field budget relationships are contradictory. */

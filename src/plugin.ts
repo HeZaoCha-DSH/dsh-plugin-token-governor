@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto'
+import { mkdir, writeFile } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { MessageId, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { buildBiReport, renderBiCsv, renderBiHtml, type PricingConfig } from './bi.js'
 import { type Config, assertValidConfig, type EffortOverride } from './config.js'
 import {
   effectiveBudgets,
@@ -14,6 +18,11 @@ import {
   type MinimalTokenMeter,
   type MinimalToolResultPruner,
 } from './compactor.js'
+import {
+  PersistentLedgerStore,
+  resolveConfiguredLedgerPath,
+  resolveDefaultReportDir,
+} from './ledger-store.js'
 import { sliceToolResultContent, type MinimalSpillStore } from './slicer.js'
 import { TelemetryLedger, formatStatusReport, type UsageLike } from './telemetry.js'
 
@@ -29,6 +38,24 @@ declare module '@deepseek-ai/dsh-llm' {
 
 interface MinimalCommandRuntime {
   register(definition: CommandDefinition): () => void
+}
+
+interface MinimalWebRoute {
+  readonly kind: 'exact' | 'prefix'
+  readonly path: string
+  readonly handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+}
+
+interface MinimalWebServer {
+  register(route: MinimalWebRoute): () => void
+}
+
+interface MinimalConnectionHandle {
+  requestRejection?(request: {
+    readonly headers: IncomingMessage['headers']
+    readonly method?: string | undefined
+    readonly url?: string | undefined
+  }): { readonly status: number; readonly message?: string | undefined } | number | undefined
 }
 
 interface MinimalLlmModelInfo {
@@ -194,6 +221,17 @@ export function apply(ctx: Context, config: Config): void {
   assertValidConfig(config)
 
   const ledger = new TelemetryLedger(config.maxTrackedSessions)
+  const resolvedLedgerPath = resolveConfiguredLedgerPath(config.ledgerPath)
+  const ledgerStore =
+    resolvedLedgerPath !== null
+      ? new PersistentLedgerStore(resolvedLedgerPath, (msg) => logWarn(ctx, msg))
+      : undefined
+  const pricing: PricingConfig = {
+    uncachedInputPerM: config.pricingUncachedInputPerM,
+    cacheReadPerM: config.pricingCacheReadPerM,
+    outputPerM: config.pricingOutputPerM,
+    usdToCnyRate: config.usdToCnyRate,
+  }
   const inFlightCompactions = new Set<string>()
   const exemptSet = new Set(config.exemptTools)
 
@@ -216,7 +254,9 @@ export function apply(ctx: Context, config: Config): void {
   // 1. Subagent reasoningEffort capping on agent/created via official DSH 0.3 AgentModel.select()
   ctx.on('agent/created', async ({ agent, signal }: { agent: Agent; signal?: AbortSignal }): Promise<undefined> => {
     sessionAgents.set(agent.session, agent)
-    if (!config.enabled || !isSubagentSession(agent.session)) return undefined
+    const subagent = isSubagentSession(agent.session)
+    if (subagent) ledger.getOrCreate(agent.session.id).isSubagent = true
+    if (!config.enabled || !subagent) return undefined
     await applyAgentEffortCap(ctx, agent, config.subagentReasoningEffort, ledger, signal)
     return undefined
   })
@@ -255,10 +295,7 @@ export function apply(ctx: Context, config: Config): void {
         if (!outcome.changed) return decision
 
         if (sessionId !== undefined) {
-          const stats = ledger.getOrCreate(sessionId)
-          stats.slicedResults += 1
-          if (outcome.spilled) stats.spilledResults += 1
-          stats.charsSavedInline += outcome.charsSaved
+          ledger.recordInlineSlice(sessionId, outcome.charsSaved, outcome.spilled)
         }
 
         return {
@@ -295,9 +332,12 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const stats = ledger.getOrCreate(agent.session.id)
+      if (isSubagentSession(agent.session)) stats.isSubagent = true
 
       // Hard per-turn runaway circuit breaker (preserves queued next-turn inbox).
       if (config.maxTurnSteps > 0 && step > config.maxTurnSteps) {
+        stats.runawayHalts += 1
+        ledgerStore?.enqueue(stats)
         const reason = `dsh-token-governor: halted runaway turn #${turn} at step ${step} (maxTurnSteps=${config.maxTurnSteps})`
         logWarn(ctx, reason)
         try {
@@ -395,6 +435,8 @@ export function apply(ctx: Context, config: Config): void {
       const turn = (event.data as { turn?: number })?.turn ?? 0
       ledger.recordTurnStart(session.id, turn)
     } else if (evType === 'turn/end') {
+      const snap = ledger.peek(session.id)
+      if (snap !== undefined) ledgerStore?.enqueue(snap)
       // Fallback for aborted/errored turns that skip agent/turn-stopping; defer out of SessionStore's synchronous append lock.
       if (stepDownRestores.has(session)) {
         queueMicrotask(() => {
@@ -430,8 +472,10 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  // 5. Immediate scope-respecting cleanup on agent and session disposal
+  // 5. Immediate scope-respecting flush + cleanup on agent and session disposal
   const cleanupSession = (sessionId: string): void => {
+    const snap = ledger.peek(sessionId)
+    if (snap !== undefined) ledgerStore?.enqueue(snap)
     ledger.delete(sessionId)
     inFlightCompactions.delete(sessionId)
   }
@@ -446,13 +490,14 @@ export function apply(ctx: Context, config: Config): void {
   const buildCommandDefinition = (): CommandDefinition => ({
     name: 'token-guard',
     description:
-      'Inspect session token pressure, KV cache health, or trigger prune/compact (status | prune | compact | reset)',
+      'Inspect session token pressure, generate BI savings reports, or trigger prune/compact (status | report [html|json|csv] | prune | compact | reset)',
     input: {
-      hint: '[status | prune | compact | reset]',
+      hint: '[status | report [html|json|csv] | prune | compact | reset]',
     },
     recordInput: false,
     handler: async (inv: CommandInvocation): Promise<CommandResult> => {
-      const sub = inv.rawInput.trim().toLowerCase() || 'status'
+      const tokens = inv.rawInput.trim().toLowerCase().split(/\s+/u).filter(Boolean)
+      const sub = tokens[0] || 'status'
       const session = inv.agent.session
       const stats = ledger.getOrCreate(session.id)
       const { ceiling } = effectiveBudgets(session, config)
@@ -462,6 +507,55 @@ export function apply(ctx: Context, config: Config): void {
         return {
           kind: 'success',
           text: formatStatusReport(stats, ceiling, measured),
+        }
+      }
+
+      if (sub === 'report') {
+        const fmtArg = tokens[1] ?? 'html'
+        if (fmtArg !== 'html' && fmtArg !== 'json' && fmtArg !== 'csv') {
+          return {
+            kind: 'error',
+            text: '[dsh-token-governor] Unknown report format. Usage: /token-guard report [html | json | csv]',
+          }
+        }
+        try {
+          if (ledgerStore !== undefined) {
+            ledgerStore.enqueue(stats)
+            await ledgerStore.flush()
+          }
+          const report = await buildBiReport({
+            ledgerPath: resolvedLedgerPath,
+            liveSnapshots: ledger.snapshotAll(),
+            pricing,
+          })
+          const outPath = join(resolveDefaultReportDir(), `bi-report.${fmtArg}`)
+          const body =
+            fmtArg === 'html'
+              ? renderBiHtml(report)
+              : fmtArg === 'csv'
+                ? renderBiCsv(report)
+                : `${JSON.stringify(report, null, 2)}\n`
+          await mkdir(dirname(outPath), { recursive: true, mode: 0o700 })
+          await writeFile(outPath, body, { encoding: 'utf8', mode: 0o600 })
+          const deltaLabel =
+            report.comparison.avgTokensPerCallDeltaPct !== null
+              ? `${report.comparison.avgTokensPerCallDeltaPct > 0 ? '+' : ''}${report.comparison.avgTokensPerCallDeltaPct}%`
+              : 'baseline collecting'
+          return {
+            kind: 'success',
+            text: [
+              `[dsh-token-governor] BI report generated (${fmtArg.toUpperCase()}) -> ${outPath}`,
+              `- Sessions     : ${report.overall.sessions} (${report.before.sessions} baseline / ${report.after.sessions} governed) · ${report.overall.calls.toLocaleString('en-US')} calls`,
+              `- Avg Tok/Call : ${report.before.avgTokensPerCall.toLocaleString('en-US')} -> ${report.after.avgTokensPerCall.toLocaleString('en-US')} (${deltaLabel})`,
+              `- KV Cache Hit : ${report.before.cacheHitRate}% -> ${report.after.cacheHitRate}%`,
+              `- Saved Tokens : ~${report.savingsBreakdown.totalCompoundedTokens.toLocaleString('en-US')} compounded tok (est. ¥${report.after.estSavedCny.toFixed(2)} / $${report.after.estSavedUsd.toFixed(4)})`,
+            ].join('\n'),
+          }
+        } catch (err) {
+          return {
+            kind: 'error',
+            text: `[dsh-token-governor] Report generation failed: ${err instanceof Error ? err.message : String(err)}`,
+          }
         }
       }
 
@@ -516,9 +610,8 @@ export function apply(ctx: Context, config: Config): void {
           if (res === null) {
             return { kind: 'success', text: '[dsh-token-governor] No compactable history span available.' }
           }
-          const postStats = ledger.getOrCreate(session.id)
-          postStats.proactiveCompactions += 1
-          postStats.tokensCompacted += res.shadowedTokenCount
+          ledger.recordProactiveCompaction(session.id, res.shadowedTokenCount)
+          ledgerStore?.enqueue(ledger.getOrCreate(session.id))
           return {
             kind: 'success',
             text: `[dsh-token-governor] Compacted ${res.shadowedTokenCount.toLocaleString('en-US')} surface tokens.`,
@@ -535,7 +628,7 @@ export function apply(ctx: Context, config: Config): void {
 
       return {
         kind: 'error',
-        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | prune | compact | reset]',
+        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | report [html|json|csv] | prune | compact | reset]',
       }
     },
   })
@@ -548,7 +641,141 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
+  // 7. Optional fail-closed authenticated live BI Web Panel when DSH runs in Web UI mode (ctx.webServer + ctx.connection)
+  ctx.inject(['webServer', 'connection'], (webCtx) => {
+    const webServer = (webCtx as { webServer?: MinimalWebServer }).webServer
+    if (webServer?.register === undefined) return
+
+    const authorize = (req: IncomingMessage, res: ServerResponse): boolean => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.statusCode = 405
+        res.end('Method Not Allowed')
+        return false
+      }
+      const conn =
+        (webCtx as { connection?: MinimalConnectionHandle }).connection ??
+        (webCtx.get?.('connection') as MinimalConnectionHandle | undefined)
+      if (typeof conn?.requestRejection !== 'function') {
+        res.statusCode = 503
+        res.end('Authentication service unavailable')
+        return false
+      }
+      const rej = conn.requestRejection({ headers: req.headers, method: req.method, url: req.url })
+      if (rej !== undefined && rej !== null) {
+        res.statusCode = typeof rej === 'number' ? rej : rej.status
+        res.end(typeof rej === 'number' ? 'Unauthorized' : (rej.message ?? 'Unauthorized'))
+        return false
+      }
+      return true
+    }
+
+    // Single-flight coalescing + 15s TTL cache prevents concurrent HTTP scans from saturating host CPU/I/O.
+    const REPORT_CACHE_TTL_MS = 15_000
+    let cachedReport: { report: Awaited<ReturnType<typeof buildBiReport>>; expiresAt: number } | undefined
+    let inFlightReport: Promise<Awaited<ReturnType<typeof buildBiReport>>> | undefined
+
+    const loadLiveReport = (): Promise<Awaited<ReturnType<typeof buildBiReport>>> => {
+      const now = Date.now()
+      if (cachedReport !== undefined && cachedReport.expiresAt > now) {
+        return Promise.resolve(cachedReport.report)
+      }
+      if (inFlightReport !== undefined) return inFlightReport
+      inFlightReport = (async () => {
+        await ledgerStore?.flush()
+        const report = await buildBiReport({
+          ledgerPath: resolvedLedgerPath,
+          liveSnapshots: ledger.snapshotAll(),
+          pricing,
+        })
+        cachedReport = { report, expiresAt: Date.now() + REPORT_CACHE_TTL_MS }
+        return report
+      })().finally(() => {
+        inFlightReport = undefined
+      })
+      return inFlightReport
+    }
+
+    const wrapHandler = (
+      fn: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+    ): ((req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
+      return async (req, res) => {
+        if (!authorize(req, res)) return
+        try {
+          await fn(req, res)
+        } catch (err) {
+          logWarn(ctx, `dsh-token-governor: web route ${req.url ?? ''} failed: ${err instanceof Error ? err.message : String(err)}`)
+          if (!res.headersSent) {
+            res.statusCode = 500
+            res.end('Internal Server Error')
+          }
+        }
+      }
+    }
+
+    const disposers = [
+      webServer.register({
+        kind: 'exact',
+        path: '/token-governor',
+        handler: wrapHandler(async (req, res) => {
+          const nonce = randomUUID().replace(/-/gu, '')
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'text/html; charset=utf-8')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          res.setHeader(
+            'Content-Security-Policy',
+            `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; frame-ancestors 'none'`,
+          )
+          if (req.method === 'HEAD') {
+            res.end()
+            return
+          }
+          res.end(renderBiHtml(await loadLiveReport(), { scriptNonce: nonce }))
+        }),
+      }),
+      webServer.register({
+        kind: 'exact',
+        path: '/token-governor/api/summary',
+        handler: wrapHandler(async (req, res) => {
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'application/json; charset=utf-8')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          if (req.method === 'HEAD') {
+            res.end()
+            return
+          }
+          res.end(JSON.stringify(await loadLiveReport()))
+        }),
+      }),
+      webServer.register({
+        kind: 'exact',
+        path: '/token-governor/api/export.csv',
+        handler: wrapHandler(async (req, res) => {
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+          res.setHeader('Content-Disposition', 'attachment; filename="dsh-token-governor-bi.csv"')
+          res.setHeader('Cache-Control', 'no-store')
+          res.setHeader('X-Content-Type-Options', 'nosniff')
+          if (req.method === 'HEAD') {
+            res.end()
+            return
+          }
+          res.end(renderBiCsv(await loadLiveReport()))
+        }),
+      }),
+    ]
+
+    webCtx.effect(() => () => {
+      for (const dispose of disposers) dispose()
+      cachedReport = undefined
+    })
+  })
+
   ctx.effect(() => () => {
+    for (const s of ledger.snapshotAll()) {
+      ledgerStore?.enqueue(s)
+    }
     ledger.clear()
     inFlightCompactions.clear()
   })

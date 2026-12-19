@@ -5,6 +5,15 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-20
+
+### Added
+
+- Cross-session persistent JSONL savings ledger (`src/ledger-store.ts`, auto-rotating at 20 MiB) with compounded per-step prompt-token savings attribution (`compoundedTokensSaved`).
+- Full DSH session-log BI analytics engine (`src/bi.ts`) streaming native Node `zstd` `.jsonl.zstd` logs for ground-truth Before/After comparison (`avgTokensPerCall`, `P50/P90 peakPrompt`, `KV cache hit %`, dual USD/CNY cost estimates, daily trends, and per-mechanism savings breakdown).
+- Self-contained offline interactive HTML BI dashboard (inline SVG charts, search/filter/sort table, Dark/Light theme, built-in CSV/JSON download) with RFC-4180 formula-injection-safe CSV export.
+- New `/token-guard report [html|json|csv]` slash command, standalone `dsh-token-governor report` CLI binary, and authenticated DSH Web UI live panel routes (`/token-governor`, `/token-governor/api/summary`, `/token-governor/api/export.csv`) respecting `ctx.connection.requestRejection`.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

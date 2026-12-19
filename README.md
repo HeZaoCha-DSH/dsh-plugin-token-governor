@@ -38,10 +38,20 @@ dsh plugin --profile <profile-name> add dsh-token-governor --registry=https://np
 
 ## Slash Commands (0 Prompt Token Cost)
 
-- `/token-guard` or `/token-guard status` — Show current session token pressure, KV cache hit rate, cache-drop count, inline characters saved, and compaction count.
+- `/token-guard` or `/token-guard status` — Show current session token pressure, KV cache hit rate, cache-drop count, compounded token savings, and compaction count.
+- `/token-guard report [html|json|csv]` — Generate an offline interactive BI dashboard (or JSON/CSV export) comparing Before vs After sessions across `$DSH_HOME/sessions` and the persistent savings ledger.
 - `/token-guard prune` — Arm a deterministic open-turn tool-result prune (`ctx.toolResultPruner`) for the next turn step without writing out-of-turn replacement events.
 - `/token-guard compact` — Trigger immediate idle-session compaction via `ctx.compaction.compactNow`.
 - `/token-guard reset` — Reset telemetry counters for the current session.
+
+### Standalone BI CLI & Web UI Live Panel
+
+```sh
+# Generate an offline interactive HTML BI dashboard (or --format csv / json)
+npx dsh-token-governor report --format html --out ./token-bi-report.html
+```
+
+When running DSH in Web UI mode (`dsh web`), `dsh-token-governor` also mounts an authenticated live BI panel at `/token-governor` (plus `/token-governor/api/summary` and `/token-governor/api/export.csv`).
 
 ## Configuration (`cordis.patch.yml`)
 
@@ -66,6 +76,11 @@ All thresholds are configurable in `cordis.patch.yml` or the DSH Plugins UI (hot
 | `cacheDropRatioThreshold` | `0.3` | Relative drop in `cacheReadTokens` counted as a KV cache drop |
 | `cacheDropMinBaselineTokens` | `16384` | Minimum prior `cacheReadTokens` before evaluating cache drops |
 | `maxTrackedSessions` | `256` | Hard LRU bound on in-memory session telemetry entries |
+| `ledgerPath` | `''` | Persistent JSONL savings ledger path (`''` = `$DSH_HOME/data/token-governor/ledger.jsonl`, `'off'` disables) |
+| `pricingUncachedInputPerM` | `0.28` | Reference USD price per 1M uncached input tokens for BI cost estimation |
+| `pricingCacheReadPerM` | `0.028` | Reference USD price per 1M cached input read tokens for BI cost estimation |
+| `pricingOutputPerM` | `0.42` | Reference USD price per 1M output tokens for BI cost estimation |
+| `usdToCnyRate` | `7.2` | USD → CNY exchange rate for dual-currency BI reports |
 
 ## Development & Verification
 

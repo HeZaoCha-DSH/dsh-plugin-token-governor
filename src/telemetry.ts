@@ -1,7 +1,13 @@
 export type CacheDropCause = 'none' | 'system-prompt-mutated' | 'compaction' | 'prefix-miss'
 
+/** Conservative average chars-per-token divisor for mixed code/JSON/CJK tool outputs. */
+export const CHARS_PER_TOKEN_ESTIMATE = 3.2
+
 export interface SessionStats {
   sessionId: string
+  isSubagent: boolean
+  startedAt: number
+  updatedAt: number
   steps: number
   currentTurn: number
   currentTurnSteps: number
@@ -27,7 +33,14 @@ export interface SessionStats {
   charsSavedPrune: number
   proactiveCompactions: number
   tokensCompacted: number
+  /** Active per-step savings carried forward across subsequent turns/steps in this session. */
+  activeInlineCharsSaved: number
+  activePrunedCharsSaved: number
+  activeCompactedTokens: number
+  /** Cumulative compounded prompt tokens saved across subsequent steps of the session. */
+  compoundedTokensSaved: number
   effortAdjustments: number
+  runawayHalts: number
 }
 
 export interface UsageLike {
@@ -54,9 +67,12 @@ function sanitizeDisplayId(id: string): string {
   return out || 'unknown'
 }
 
-function createEmptyStats(sessionId: string): SessionStats {
+function createEmptyStats(sessionId: string, now = Date.now()): SessionStats {
   return {
     sessionId,
+    isSubagent: false,
+    startedAt: now,
+    updatedAt: now,
     steps: 0,
     currentTurn: 0,
     currentTurnSteps: 0,
@@ -82,7 +98,12 @@ function createEmptyStats(sessionId: string): SessionStats {
     charsSavedPrune: 0,
     proactiveCompactions: 0,
     tokensCompacted: 0,
+    activeInlineCharsSaved: 0,
+    activePrunedCharsSaved: 0,
+    activeCompactedTokens: 0,
+    compoundedTokensSaved: 0,
     effortAdjustments: 0,
+    runawayHalts: 0,
   }
 }
 
@@ -119,9 +140,16 @@ export class TelemetryLedger {
     return this.entries.get(sessionId)
   }
 
+  snapshotAll(): SessionStats[] {
+    return Array.from(this.entries.values(), (s) => ({ ...s }))
+  }
+
   reset(sessionId: string): SessionStats {
+    const prevSub = this.entries.get(sessionId)?.isSubagent ?? false
     this.entries.delete(sessionId)
-    return this.getOrCreate(sessionId)
+    const fresh = this.getOrCreate(sessionId)
+    fresh.isSubagent = prevSub
+    return fresh
   }
 
   delete(sessionId: string): boolean {
@@ -136,11 +164,13 @@ export class TelemetryLedger {
     const s = this.getOrCreate(sessionId)
     s.currentTurn = turn
     s.currentTurnSteps = 0
+    s.updatedAt = Date.now()
   }
 
   recordSystemPrompt(sessionId: string, explicitRewrite = false): void {
     const s = this.getOrCreate(sessionId)
     s.sysPromptCount += 1
+    s.updatedAt = Date.now()
     if (explicitRewrite || s.sysPromptCount > 1) {
       s.pendingSysPromptMutation = true
     }
@@ -149,6 +179,35 @@ export class TelemetryLedger {
   recordCompactionEnd(sessionId: string): void {
     const s = this.getOrCreate(sessionId)
     s.pendingCompaction = true
+    s.updatedAt = Date.now()
+  }
+
+  recordInlineSlice(sessionId: string, charsSaved: number, spilled: boolean): void {
+    const s = this.getOrCreate(sessionId)
+    const safeChars = safeNonNegativeNumber(charsSaved)
+    s.slicedResults += 1
+    if (spilled) s.spilledResults += 1
+    s.charsSavedInline += safeChars
+    s.activeInlineCharsSaved += safeChars
+    s.updatedAt = Date.now()
+  }
+
+  recordProactivePrune(sessionId: string, charsRemoved: number): void {
+    const s = this.getOrCreate(sessionId)
+    const safeChars = safeNonNegativeNumber(charsRemoved)
+    s.proactivePrunes += 1
+    s.charsSavedPrune += safeChars
+    s.activePrunedCharsSaved += safeChars
+    s.updatedAt = Date.now()
+  }
+
+  recordProactiveCompaction(sessionId: string, tokensCompacted: number): void {
+    const s = this.getOrCreate(sessionId)
+    const safeTokens = safeNonNegativeNumber(tokensCompacted)
+    s.proactiveCompactions += 1
+    s.tokensCompacted += safeTokens
+    s.activeCompactedTokens += safeTokens
+    s.updatedAt = Date.now()
   }
 
   recordAssistantUsage(
@@ -165,6 +224,15 @@ export class TelemetryLedger {
     }
     s.steps += 1
     s.currentTurnSteps += 1
+    s.updatedAt = Date.now()
+
+    // Accumulate compounded per-step savings avoided on this model call.
+    const perStepSaved =
+      Math.round((s.activeInlineCharsSaved + s.activePrunedCharsSaved) / CHARS_PER_TOKEN_ESTIMATE) +
+      s.activeCompactedTokens
+    if (perStepSaved > 0) {
+      s.compoundedTokensSaved += perStepSaved
+    }
 
     if (usage === undefined) {
       s.pendingSysPromptMutation = false
@@ -226,6 +294,6 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
     `- Calls          : ${stats.steps} steps (current turn #${stats.currentTurn}: ${stats.currentTurnSteps} steps)`,
     `- Cumulative     : ${stats.totalTokens.toLocaleString('en-US')} total | ${stats.inputTokens.toLocaleString('en-US')} uncached in | ${stats.cacheReadTokens.toLocaleString('en-US')} cache read (${cacheRate}%) | ${stats.cacheWriteTokens.toLocaleString('en-US')} cache write | ${stats.outputTokens.toLocaleString('en-US')} out`,
     `- KV Cache Health: ${stats.cacheDrops} drop(s) (${stats.cacheDropTokensLost.toLocaleString('en-US')} cached tok lost, last cause: ${stats.lastCacheDropCause}), system prompt writes: ${stats.sysPromptCount}`,
-    `- Savings        : ${stats.slicedResults} oversized result(s) sliced (${stats.spilledResults} spilled, ${stats.charsSavedInline.toLocaleString('en-US')} inline chars saved) | ${stats.proactivePrunes} prune pass(es) (${stats.charsSavedPrune.toLocaleString('en-US')} chars) | ${stats.proactiveCompactions} proactive compaction(s) (${stats.tokensCompacted.toLocaleString('en-US')} tok compacted) | ${stats.effortAdjustments} reasoning cap(s)`,
+    `- Savings        : ~${stats.compoundedTokensSaved.toLocaleString('en-US')} compounded tok saved | ${stats.slicedResults} oversized result(s) sliced (${stats.spilledResults} spilled, ${stats.charsSavedInline.toLocaleString('en-US')} inline chars) | ${stats.proactivePrunes} prune pass(es) (${stats.charsSavedPrune.toLocaleString('en-US')} chars) | ${stats.proactiveCompactions} compaction(s) (${stats.tokensCompacted.toLocaleString('en-US')} tok) | ${stats.effortAdjustments} reasoning cap(s)`,
   ].join('\n')
 }

@@ -244,6 +244,7 @@ export async function governPreStepCompaction(
           prunedChars = pruneRes.charsRemoved
           stats.proactivePrunes += 1
           stats.charsSavedPrune += prunedChars
+          stats.activePrunedCharsSaved += prunedChars
           refreshMeasurement()
         }
       } catch (err) {
@@ -266,6 +267,7 @@ export async function governPreStepCompaction(
             compactedTokens = compactRes.shadowedTokenCount
             stats.proactiveCompactions += 1
             stats.tokensCompacted += compactedTokens
+            stats.activeCompactedTokens += compactedTokens
             refreshMeasurement()
             options?.checkedGenerations?.set(agent.session, generationKey())
           } catch (err) {

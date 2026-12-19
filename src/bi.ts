@@ -1,0 +1,1193 @@
+import { createReadStream } from 'node:fs'
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { zstdDecompressSync } from 'node:zlib'
+import {
+  readLedgerRecords,
+  resolveDefaultLedgerPath,
+  resolveDefaultSessionsDir,
+  toLedgerRecord,
+  type LedgerRecord,
+} from './ledger-store.js'
+import { CHARS_PER_TOKEN_ESTIMATE, type SessionStats } from './telemetry.js'
+
+const ZSTD_MAGIC_BUF = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const MAX_SCAN_DEPTH = 4
+const SCAN_CONCURRENCY = 8
+/** Cap individual compressed log read at 128 MiB to keep heap bounded. */
+const MAX_ZSTD_FILE_BYTES = 128 * 1024 * 1024
+/** Bounded LRU cache for immutable historical session log summaries keyed by path+mtime+size. */
+const MAX_SCAN_CACHE_ENTRIES = 4096
+
+export interface PricingConfig {
+  readonly uncachedInputPerM: number
+  readonly cacheReadPerM: number
+  readonly outputPerM: number
+  readonly usdToCnyRate: number
+}
+
+export const DEFAULT_PRICING: PricingConfig = {
+  uncachedInputPerM: 0.28,
+  cacheReadPerM: 0.028,
+  outputPerM: 0.42,
+  usdToCnyRate: 7.2,
+}
+
+export interface BiSessionRow {
+  readonly sessionId: string
+  readonly date: string
+  readonly timestampMs: number
+  readonly workspace: string
+  readonly isSubagent: boolean
+  readonly governed: boolean
+  readonly calls: number
+  readonly inputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+  readonly avgTokensPerCall: number
+  readonly peakPromptTokens: number
+  readonly cacheHitRate: number
+  readonly cacheDrops: number
+  readonly slicedResults: number
+  readonly charsSavedInline: number
+  readonly proactivePrunes: number
+  readonly charsSavedPrune: number
+  readonly proactiveCompactions: number
+  readonly tokensCompacted: number
+  readonly compoundedTokensSaved: number
+  readonly effortAdjustments: number
+  readonly runawayHalts: number
+  readonly estCostUsd: number
+  readonly estCostCny: number
+}
+
+export interface GroupMetrics {
+  readonly sessions: number
+  readonly subagentSessions: number
+  readonly calls: number
+  readonly inputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+  readonly avgTokensPerCall: number
+  readonly p50PeakPrompt: number
+  readonly p90PeakPrompt: number
+  readonly cacheHitRate: number
+  readonly subagentAvgOutput: number
+  readonly estCostUsd: number
+  readonly estCostCny: number
+  readonly compoundedTokensSaved: number
+  readonly estSavedUsd: number
+  readonly estSavedCny: number
+}
+
+export interface BiComparison {
+  readonly hasBaselineAndGoverned: boolean
+  readonly avgTokensPerCallDeltaPct: number | null
+  readonly p90PeakPromptDeltaPct: number | null
+  readonly cacheHitRateDeltaPp: number | null
+  readonly subagentOutputDeltaPct: number | null
+  readonly estCostPerCallDeltaPct: number | null
+}
+
+export interface DailyPoint {
+  readonly date: string
+  readonly governedSessions: number
+  readonly baselineSessions: number
+  readonly calls: number
+  readonly totalTokens: number
+  readonly avgTokensPerCall: number
+  readonly peakPromptTokens: number
+  readonly cacheHitRate: number
+  readonly compoundedTokensSaved: number
+  readonly estCostUsd: number
+}
+
+export interface SavingsBreakdown {
+  readonly inlineSlicingTokens: number
+  readonly pruneTokens: number
+  readonly compactionTokens: number
+  readonly reasoningTieringEstTokens: number
+  readonly totalCompoundedTokens: number
+}
+
+export interface BiReport {
+  readonly generatedAt: string
+  readonly governorActivatedAt: string | null
+  readonly pricing: PricingConfig
+  readonly scannedFiles: number
+  readonly skippedFiles: number
+  readonly ledgerSessions: number
+  readonly overall: GroupMetrics
+  readonly before: GroupMetrics
+  readonly after: GroupMetrics
+  readonly comparison: BiComparison
+  readonly savingsBreakdown: SavingsBreakdown
+  readonly daily: readonly DailyPoint[]
+  readonly topSessions: readonly BiSessionRow[]
+}
+
+export interface BuildBiReportOptions {
+  sessionsDir?: string | undefined
+  ledgerPath?: string | null | undefined
+  liveSnapshots?: readonly SessionStats[] | undefined
+  since?: string | number | undefined
+  pricing?: Partial<PricingConfig> | undefined
+  maxFiles?: number | undefined
+}
+
+export interface RenderBiHtmlOptions {
+  readonly scriptNonce?: string | undefined
+}
+
+interface ScannedLogSummary {
+  sessionId: string
+  timestampMs: number
+  workspace: string
+  isSubagent: boolean
+  calls: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  totalTokens: number
+  peakPromptTokens: number
+}
+
+interface CandidateFile {
+  readonly path: string
+  readonly mtimeMs: number
+  readonly size: number
+}
+
+const scanSummaryCache = new Map<string, ScannedLogSummary | null>()
+
+function cacheGet(key: string): ScannedLogSummary | null | undefined {
+  if (!scanSummaryCache.has(key)) return undefined
+  const val = scanSummaryCache.get(key)!
+  scanSummaryCache.delete(key)
+  scanSummaryCache.set(key, val)
+  return val
+}
+
+function cacheSet(key: string, value: ScannedLogSummary | null): void {
+  if (scanSummaryCache.size >= MAX_SCAN_CACHE_ENTRIES) {
+    const oldest = scanSummaryCache.keys().next().value
+    if (oldest !== undefined) scanSummaryCache.delete(oldest)
+  }
+  scanSummaryCache.set(key, value)
+}
+
+function safePos(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
+}
+
+export function estimateCostUsd(
+  uncachedInput: number,
+  cacheRead: number,
+  cacheWrite: number,
+  output: number,
+  pricing: PricingConfig,
+): number {
+  return (
+    ((uncachedInput + cacheWrite) * pricing.uncachedInputPerM +
+      cacheRead * pricing.cacheReadPerM +
+      output * pricing.outputPerM) /
+    1_000_000
+  )
+}
+
+function formatUtcDate(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '1970-01-01'
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function percentile(sortedAsc: readonly number[], p: number): number {
+  if (sortedAsc.length === 0) return 0
+  const idx = Math.min(sortedAsc.length - 1, Math.max(0, Math.floor((sortedAsc.length - 1) * p)))
+  return sortedAsc[idx]!
+}
+
+function pctDelta(before: number, after: number): number | null {
+  if (before <= 0) return null
+  return Number((((after - before) / before) * 100).toFixed(2))
+}
+
+function fallbackSessionIdFromPath(filePath: string): string {
+  const parts = filePath.split(/[\\/]/u).filter(Boolean)
+  const file = parts[parts.length - 1] ?? 'unknown'
+  const parent = parts[parts.length - 2]
+  if (parent !== undefined && /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/u.test(file)) {
+    return `${parent}/${file}`
+  }
+  return file
+}
+
+async function collectCandidateFiles(dir: string, depth: number, out: CandidateFile[]): Promise<void> {
+  if (depth > MAX_SCAN_DEPTH) return
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      await collectCandidateFiles(full, depth + 1, out)
+    } else if (entry.isFile() && (entry.name.endsWith('.jsonl.zstd') || entry.name.endsWith('.jsonl'))) {
+      try {
+        const st = await lstat(full)
+        if (!st.isSymbolicLink() && st.isFile()) {
+          out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size })
+        }
+      } catch {
+        // Ignore vanished files.
+      }
+    }
+  }
+}
+
+interface LineAccumulator {
+  sessionId: string
+  timestampMs: number
+  workspace: string
+  isSubagent: boolean
+  calls: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  totalTokens: number
+  peakPromptTokens: number
+  lineNo: number
+}
+
+function createAccumulator(): LineAccumulator {
+  return {
+    sessionId: '',
+    timestampMs: 0,
+    workspace: '',
+    isSubagent: false,
+    calls: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    peakPromptTokens: 0,
+    lineNo: 0,
+  }
+}
+
+function ingestJsonlLine(acc: LineAccumulator, line: string): void {
+  if (line.length === 0) return
+  acc.lineNo += 1
+  if (acc.lineNo === 1) {
+    try {
+      const hdr = JSON.parse(line) as Record<string, unknown>
+      if (typeof hdr.id === 'string') acc.sessionId = hdr.id
+      if (typeof hdr.createdAt === 'number' && Number.isFinite(hdr.createdAt)) acc.timestampMs = hdr.createdAt
+      if (typeof hdr.cwd === 'string') acc.workspace = hdr.cwd
+      if (hdr.origin === 'subagent' || (typeof hdr.delegationDepth === 'number' && hdr.delegationDepth > 0)) {
+        acc.isSubagent = true
+      }
+    } catch {
+      // Malformed header line; continue scanning for usage events.
+    }
+    return
+  }
+
+  // Fast substring pre-filter skips 95%+ of lines (tool outputs, stream chunks) without JSON.parse.
+  if (!line.includes('"assistant/message"') || !line.includes('"usage"')) return
+
+  try {
+    const ev = JSON.parse(line) as {
+      type?: string
+      time?: number
+      data?: { usage?: Record<string, unknown> }
+    }
+    if (ev.type !== 'assistant/message') return
+    const u = ev.data?.usage
+    if (u === undefined || u === null || typeof u !== 'object') return
+
+    if (acc.timestampMs === 0 && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
+      acc.timestampMs = ev.time
+    }
+
+    const cr = safePos(u.cacheReadTokens ?? u.cachedInputTokens)
+    const cw = safePos(u.cacheWriteTokens)
+    const out = safePos(u.outputTokens ?? u.completionTokens)
+    const uncachedIn =
+      u.inputTokens !== undefined
+        ? safePos(u.inputTokens)
+        : Math.max(0, safePos(u.promptTokens) - cr - cw)
+    const stepPrompt = uncachedIn + cr + cw
+    const tot = u.totalTokens !== undefined ? safePos(u.totalTokens) : stepPrompt + out
+
+    acc.calls += 1
+    acc.inputTokens += uncachedIn
+    acc.cacheReadTokens += cr
+    acc.cacheWriteTokens += cw
+    acc.outputTokens += out
+    acc.totalTokens += tot
+    if (stepPrompt > acc.peakPromptTokens) acc.peakPromptTokens = stepPrompt
+  } catch {
+    // Ignore truncated JSON line.
+  }
+}
+
+/**
+ * Decode concatenated multi-frame ZSTD buffers (RFC 8878) cleanly in native Node:
+ * Node's built-in `zstdDecompressSync` / `createZstdDecompress` stops after frame 1,
+ * whereas DSH v4 session logs append one zstd frame per flush (up to hundreds of frames).
+ */
+function parseMultiFrameZstd(buf: Buffer, acc: LineAccumulator): boolean {
+  const offsets: number[] = []
+  let pos = 0
+  while (pos < buf.length) {
+    const hit = buf.indexOf(ZSTD_MAGIC_BUF, pos)
+    if (hit < 0) break
+    offsets.push(hit)
+    pos = hit + 4
+  }
+  if (offsets.length === 0) return false
+
+  let carry = ''
+  let decodedAnyFrame = false
+  let i = 0
+  while (i < offsets.length) {
+    const start = offsets[i]!
+    let decoded: Buffer | undefined
+    let nextIdx = i + 1
+    // Coalesce across rare false-magic hits inside compressed payloads until decompression succeeds.
+    for (let endIdx = i + 1; endIdx <= offsets.length; endIdx += 1) {
+      const end = endIdx < offsets.length ? offsets[endIdx]! : buf.length
+      try {
+        decoded = zstdDecompressSync(buf.subarray(start, end))
+        nextIdx = endIdx
+        break
+      } catch {
+        // Try extending to the next candidate magic boundary.
+      }
+    }
+    if (decoded === undefined) {
+      i += 1
+      continue
+    }
+    decodedAnyFrame = true
+    const chunk = carry + decoded.toString('utf8')
+    const lines = chunk.split(/\r?\n/u)
+    carry = lines.pop() ?? ''
+    for (const line of lines) ingestJsonlLine(acc, line)
+    i = nextIdx
+  }
+  if (carry.length > 0) ingestJsonlLine(acc, carry)
+  return decodedAnyFrame
+}
+
+async function parseSingleSessionFile(candidate: CandidateFile): Promise<ScannedLogSummary | null> {
+  const cacheKey = `${candidate.path}:${candidate.mtimeMs}:${candidate.size}`
+  const cached = cacheGet(cacheKey)
+  if (cached !== undefined) return cached
+
+  const acc = createAccumulator()
+
+  if (candidate.path.endsWith('.zstd')) {
+    if (candidate.size === 0 || candidate.size > MAX_ZSTD_FILE_BYTES) {
+      cacheSet(cacheKey, null)
+      return null
+    }
+    let buf: Buffer
+    try {
+      buf = await readFile(candidate.path)
+    } catch {
+      return null
+    }
+    const isZstd = buf.length >= 4 && buf.subarray(0, 4).equals(ZSTD_MAGIC_BUF)
+    if (isZstd) {
+      const ok = parseMultiFrameZstd(buf, acc)
+      if (!ok && acc.calls === 0) {
+        cacheSet(cacheKey, null)
+        return null
+      }
+    } else {
+      for (const line of buf.toString('utf8').split(/\r?\n/u)) {
+        ingestJsonlLine(acc, line)
+      }
+    }
+  } else {
+    const fileStream = createReadStream(candidate.path, { encoding: 'utf8' })
+    fileStream.on('error', () => {
+      fileStream.destroy()
+    })
+    const rl = createInterface({ input: fileStream, crlfDelay: Infinity })
+    try {
+      for await (const line of rl) {
+        ingestJsonlLine(acc, line)
+      }
+    } catch {
+      // Fall through with any lines parsed prior to read error.
+    } finally {
+      rl.close()
+      fileStream.destroy()
+    }
+  }
+
+  if (acc.calls === 0) {
+    cacheSet(cacheKey, null)
+    return null
+  }
+
+  const summary: ScannedLogSummary = {
+    sessionId: acc.sessionId || fallbackSessionIdFromPath(candidate.path),
+    timestampMs: acc.timestampMs,
+    workspace: acc.workspace,
+    isSubagent: acc.isSubagent,
+    calls: acc.calls,
+    inputTokens: acc.inputTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    cacheWriteTokens: acc.cacheWriteTokens,
+    outputTokens: acc.outputTokens,
+    totalTokens: acc.totalTokens,
+    peakPromptTokens: acc.peakPromptTokens,
+  }
+  cacheSet(cacheKey, summary)
+  return summary
+}
+
+export async function scanSessionLogs(
+  sessionsDir: string,
+  maxFiles = 5000,
+): Promise<{ sessions: Map<string, ScannedLogSummary>; scannedFiles: number; skippedFiles: number }> {
+  const allCandidates: CandidateFile[] = []
+  await collectCandidateFiles(sessionsDir, 0, allCandidates)
+
+  // Always retain the newest sessions first when maxFiles caps the scan window.
+  allCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  const candidates = allCandidates.slice(0, Math.max(1, maxFiles))
+
+  const sessions = new Map<string, ScannedLogSummary>()
+  let skippedFiles = 0
+  let cursor = 0
+
+  const worker = async (): Promise<void> => {
+    while (cursor < candidates.length) {
+      const idx = cursor
+      cursor += 1
+      const summary = await parseSingleSessionFile(candidates[idx]!)
+      if (summary === null) {
+        skippedFiles += 1
+        continue
+      }
+      const existing = sessions.get(summary.sessionId)
+      if (existing === undefined || summary.calls > existing.calls) {
+        sessions.set(summary.sessionId, summary)
+      }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, candidates.length)) }, () => worker())
+  await Promise.all(workers)
+
+  return { sessions, scannedFiles: candidates.length, skippedFiles }
+}
+
+function summarizeGroup(rows: readonly BiSessionRow[], pricing: PricingConfig): GroupMetrics {
+  let subagentSessions = 0
+  let subagentCalls = 0
+  let subagentOutputTokens = 0
+  let calls = 0
+  let inputTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  let outputTokens = 0
+  let totalTokens = 0
+  let compoundedTokensSaved = 0
+  let estCostUsd = 0
+  const peaks: number[] = []
+
+  for (const r of rows) {
+    if (r.isSubagent) {
+      subagentSessions += 1
+      subagentCalls += r.calls
+      subagentOutputTokens += r.outputTokens
+    }
+    calls += r.calls
+    inputTokens += r.inputTokens
+    cacheReadTokens += r.cacheReadTokens
+    cacheWriteTokens += r.cacheWriteTokens
+    outputTokens += r.outputTokens
+    totalTokens += r.totalTokens
+    compoundedTokensSaved += r.compoundedTokensSaved
+    estCostUsd += r.estCostUsd
+    peaks.push(r.peakPromptTokens)
+  }
+
+  peaks.sort((a, b) => a - b)
+  const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
+  const cacheHitRate = promptTotal > 0 ? Number(((cacheReadTokens / promptTotal) * 100).toFixed(2)) : 0
+  const blendedPromptPricePerM = pricing.cacheReadPerM * 0.9 + pricing.uncachedInputPerM * 0.1
+  const estSavedUsd = (compoundedTokensSaved * blendedPromptPricePerM) / 1_000_000
+
+  return {
+    sessions: rows.length,
+    subagentSessions,
+    calls,
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    totalTokens,
+    avgTokensPerCall: calls > 0 ? Math.round(totalTokens / calls) : 0,
+    p50PeakPrompt: percentile(peaks, 0.5),
+    p90PeakPrompt: percentile(peaks, 0.9),
+    cacheHitRate,
+    subagentAvgOutput: subagentCalls > 0 ? Math.round(subagentOutputTokens / subagentCalls) : 0,
+    estCostUsd: Number(estCostUsd.toFixed(4)),
+    estCostCny: Number((estCostUsd * pricing.usdToCnyRate).toFixed(2)),
+    compoundedTokensSaved,
+    estSavedUsd: Number(estSavedUsd.toFixed(4)),
+    estSavedCny: Number((estSavedUsd * pricing.usdToCnyRate).toFixed(2)),
+  }
+}
+
+export async function buildBiReport(options: BuildBiReportOptions = {}): Promise<BiReport> {
+  const pricing: PricingConfig = {
+    uncachedInputPerM: options.pricing?.uncachedInputPerM ?? DEFAULT_PRICING.uncachedInputPerM,
+    cacheReadPerM: options.pricing?.cacheReadPerM ?? DEFAULT_PRICING.cacheReadPerM,
+    outputPerM: options.pricing?.outputPerM ?? DEFAULT_PRICING.outputPerM,
+    usdToCnyRate: options.pricing?.usdToCnyRate ?? DEFAULT_PRICING.usdToCnyRate,
+  }
+
+  const sessionsDir = options.sessionsDir ?? resolveDefaultSessionsDir()
+  const ledgerPath = options.ledgerPath === undefined ? resolveDefaultLedgerPath() : options.ledgerPath
+
+  const [{ sessions: scannedMap, scannedFiles, skippedFiles }, persistedMap] = await Promise.all([
+    sessionsDir
+      ? scanSessionLogs(sessionsDir, options.maxFiles)
+      : Promise.resolve({ sessions: new Map<string, ScannedLogSummary>(), scannedFiles: 0, skippedFiles: 0 }),
+    ledgerPath ? readLedgerRecords(ledgerPath) : Promise.resolve(new Map<string, LedgerRecord>()),
+  ])
+
+  const ledgerMap = new Map<string, LedgerRecord>(persistedMap)
+  if (options.liveSnapshots !== undefined) {
+    for (const s of options.liveSnapshots) {
+      if (s.steps === 0 && s.slicedResults === 0 && s.proactiveCompactions === 0 && s.effortAdjustments === 0) continue
+      const rec = toLedgerRecord(s)
+      const prev = ledgerMap.get(rec.sessionId)
+      if (prev === undefined || rec.updatedAt >= prev.updatedAt || rec.steps >= prev.steps) {
+        ledgerMap.set(rec.sessionId, rec)
+      }
+    }
+  }
+
+  let sinceMs: number | null = null
+  if (typeof options.since === 'number' && Number.isFinite(options.since)) {
+    sinceMs = options.since
+  } else if (typeof options.since === 'string' && options.since.trim().length > 0) {
+    const parsed = Date.parse(options.since)
+    if (Number.isFinite(parsed)) sinceMs = parsed
+  } else {
+    for (const rec of ledgerMap.values()) {
+      const ts = rec.startedAt > 0 ? rec.startedAt : rec.updatedAt
+      if (ts > 0 && (sinceMs === null || ts < sinceMs)) sinceMs = ts
+    }
+  }
+
+  const allSessionIds = new Set<string>([...scannedMap.keys(), ...ledgerMap.keys()])
+  const rows: BiSessionRow[] = []
+
+  for (const id of allSessionIds) {
+    const log = scannedMap.get(id)
+    const led = ledgerMap.get(id)
+    const calls = Math.max(log?.calls ?? 0, led?.steps ?? 0)
+    if (calls === 0) continue
+
+    const timestampMs =
+      (log?.timestampMs && log.timestampMs > 0 ? log.timestampMs : 0) ||
+      (led?.startedAt && led.startedAt > 0 ? led.startedAt : 0) ||
+      (led?.updatedAt && led.updatedAt > 0 ? led.updatedAt : 0)
+    const governed = led !== undefined || (sinceMs !== null && timestampMs >= sinceMs)
+    const preferLog = log !== undefined && log.calls >= (led?.steps ?? 0)
+    const inputTokens = preferLog ? log.inputTokens : (led?.inputTokens ?? 0)
+    const cacheReadTokens = preferLog ? log.cacheReadTokens : (led?.cacheReadTokens ?? 0)
+    const cacheWriteTokens = preferLog ? log.cacheWriteTokens : (led?.cacheWriteTokens ?? 0)
+    const outputTokens = preferLog ? log.outputTokens : (led?.outputTokens ?? 0)
+    const totalTokens = preferLog ? log.totalTokens : (led?.totalTokens ?? 0)
+    const peakPromptTokens = Math.max(log?.peakPromptTokens ?? 0, led?.peakPromptTokens ?? 0)
+    const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
+    const cacheHitRate = promptTotal > 0 ? Number(((cacheReadTokens / promptTotal) * 100).toFixed(2)) : 0
+    const estCostUsd = estimateCostUsd(inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, pricing)
+
+    rows.push({
+      sessionId: id,
+      date: formatUtcDate(timestampMs),
+      timestampMs,
+      workspace: log?.workspace ?? '',
+      isSubagent: Boolean(log?.isSubagent || led?.isSubagent),
+      governed,
+      calls,
+      inputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      totalTokens,
+      avgTokensPerCall: Math.round(totalTokens / calls),
+      peakPromptTokens,
+      cacheHitRate,
+      cacheDrops: led?.cacheDrops ?? 0,
+      slicedResults: led?.slicedResults ?? 0,
+      charsSavedInline: led?.charsSavedInline ?? 0,
+      proactivePrunes: led?.proactivePrunes ?? 0,
+      charsSavedPrune: led?.charsSavedPrune ?? 0,
+      proactiveCompactions: led?.proactiveCompactions ?? 0,
+      tokensCompacted: led?.tokensCompacted ?? 0,
+      compoundedTokensSaved: led?.compoundedTokensSaved ?? 0,
+      effortAdjustments: led?.effortAdjustments ?? 0,
+      runawayHalts: led?.runawayHalts ?? 0,
+      estCostUsd: Number(estCostUsd.toFixed(4)),
+      estCostCny: Number((estCostUsd * pricing.usdToCnyRate).toFixed(2)),
+    })
+  }
+
+  const beforeRows = rows.filter((r) => !r.governed)
+  const afterRows = rows.filter((r) => r.governed)
+
+  const overall = summarizeGroup(rows, pricing)
+  const before = summarizeGroup(beforeRows, pricing)
+  const after = summarizeGroup(afterRows, pricing)
+
+  const hasBoth = before.calls > 0 && after.calls > 0
+  const beforeCostPerCall = before.calls > 0 ? before.estCostUsd / before.calls : 0
+  const afterCostPerCall = after.calls > 0 ? after.estCostUsd / after.calls : 0
+
+  const comparison: BiComparison = {
+    hasBaselineAndGoverned: hasBoth,
+    avgTokensPerCallDeltaPct: hasBoth ? pctDelta(before.avgTokensPerCall, after.avgTokensPerCall) : null,
+    p90PeakPromptDeltaPct: hasBoth ? pctDelta(before.p90PeakPrompt, after.p90PeakPrompt) : null,
+    cacheHitRateDeltaPp: hasBoth ? Number((after.cacheHitRate - before.cacheHitRate).toFixed(2)) : null,
+    subagentOutputDeltaPct:
+      hasBoth && before.subagentAvgOutput > 0 && after.subagentAvgOutput > 0
+        ? pctDelta(before.subagentAvgOutput, after.subagentAvgOutput)
+        : null,
+    estCostPerCallDeltaPct: hasBoth ? pctDelta(beforeCostPerCall, afterCostPerCall) : null,
+  }
+
+  let directInlineTok = 0
+  let directPruneTok = 0
+  let directCompactionTok = 0
+  let effortAdjCount = 0
+  let governedSubCalls = 0
+  for (const r of afterRows) {
+    directInlineTok += Math.round(r.charsSavedInline / CHARS_PER_TOKEN_ESTIMATE)
+    directPruneTok += Math.round(r.charsSavedPrune / CHARS_PER_TOKEN_ESTIMATE)
+    directCompactionTok += r.tokensCompacted
+    effortAdjCount += r.effortAdjustments
+    if (r.isSubagent) governedSubCalls += r.calls
+  }
+  const directSum = directInlineTok + directPruneTok + directCompactionTok
+  const scale = directSum > 0 && after.compoundedTokensSaved > directSum ? after.compoundedTokensSaved / directSum : 1
+  const inlineSlicingTokens = Math.round(directInlineTok * scale)
+  const pruneTokens = Math.round(directPruneTok * scale)
+  const compactionTokens = Math.round(directCompactionTok * scale)
+  const reasoningTieringEstTokens =
+    before.subagentAvgOutput > after.subagentAvgOutput && after.subagentAvgOutput > 0 && governedSubCalls > 0
+      ? (before.subagentAvgOutput - after.subagentAvgOutput) * governedSubCalls
+      : effortAdjCount * 1_200
+
+  const savingsBreakdown: SavingsBreakdown = {
+    inlineSlicingTokens,
+    pruneTokens,
+    compactionTokens,
+    reasoningTieringEstTokens,
+    totalCompoundedTokens: inlineSlicingTokens + pruneTokens + compactionTokens + reasoningTieringEstTokens,
+  }
+
+  const dailyMap = new Map<
+    string,
+    {
+      governedSessions: number
+      baselineSessions: number
+      calls: number
+      totalTokens: number
+      peakPromptTokens: number
+      cacheRead: number
+      promptTotal: number
+      compoundedTokensSaved: number
+      estCostUsd: number
+    }
+  >()
+  for (const r of rows) {
+    const cur = dailyMap.get(r.date) ?? {
+      governedSessions: 0,
+      baselineSessions: 0,
+      calls: 0,
+      totalTokens: 0,
+      peakPromptTokens: 0,
+      cacheRead: 0,
+      promptTotal: 0,
+      compoundedTokensSaved: 0,
+      estCostUsd: 0,
+    }
+    if (r.governed) cur.governedSessions += 1
+    else cur.baselineSessions += 1
+    cur.calls += r.calls
+    cur.totalTokens += r.totalTokens
+    if (r.peakPromptTokens > cur.peakPromptTokens) cur.peakPromptTokens = r.peakPromptTokens
+    cur.cacheRead += r.cacheReadTokens
+    cur.promptTotal += r.inputTokens + r.cacheReadTokens + r.cacheWriteTokens
+    cur.compoundedTokensSaved += r.compoundedTokensSaved
+    cur.estCostUsd += r.estCostUsd
+    dailyMap.set(r.date, cur)
+  }
+
+  const daily: DailyPoint[] = Array.from(dailyMap.entries())
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([date, d]) => ({
+      date,
+      governedSessions: d.governedSessions,
+      baselineSessions: d.baselineSessions,
+      calls: d.calls,
+      totalTokens: d.totalTokens,
+      avgTokensPerCall: d.calls > 0 ? Math.round(d.totalTokens / d.calls) : 0,
+      peakPromptTokens: d.peakPromptTokens,
+      cacheHitRate: d.promptTotal > 0 ? Number(((d.cacheRead / d.promptTotal) * 100).toFixed(2)) : 0,
+      compoundedTokensSaved: d.compoundedTokensSaved,
+      estCostUsd: Number(d.estCostUsd.toFixed(4)),
+    }))
+
+  const topSessions = [...rows].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 100)
+
+  return {
+    generatedAt: new Date().toISOString(),
+    governorActivatedAt: sinceMs !== null ? new Date(sinceMs).toISOString() : null,
+    pricing,
+    scannedFiles,
+    skippedFiles,
+    ledgerSessions: ledgerMap.size,
+    overall,
+    before,
+    after,
+    comparison,
+    savingsBreakdown,
+    daily,
+    topSessions,
+  }
+}
+
+function csvCell(value: string | number | boolean): string {
+  let str = String(value)
+  // Neutralize CSV/Excel/Calc formula injection including leading whitespace/newlines before =,+,-,@.
+  if (/^[\t\r\n]|^\s*[=+\-@]/u.test(str)) {
+    str = `'${str}`
+  }
+  if (/[",\r\n]/u.test(str)) {
+    return `"${str.replace(/"/gu, '""')}"`
+  }
+  return str
+}
+
+export function renderBiCsv(report: BiReport): string {
+  const header = [
+    'session_id',
+    'date',
+    'governed',
+    'is_subagent',
+    'workspace',
+    'calls',
+    'total_tokens',
+    'avg_tokens_per_call',
+    'peak_prompt_tokens',
+    'input_tokens',
+    'cache_read_tokens',
+    'cache_write_tokens',
+    'output_tokens',
+    'cache_hit_rate_pct',
+    'cache_drops',
+    'sliced_results',
+    'chars_saved_inline',
+    'proactive_prunes',
+    'chars_saved_prune',
+    'proactive_compactions',
+    'tokens_compacted',
+    'compounded_tokens_saved',
+    'effort_adjustments',
+    'runaway_halts',
+    'est_cost_usd',
+    'est_cost_cny',
+  ].join(',')
+
+  const lines = [header]
+  for (const r of report.topSessions) {
+    lines.push(
+      [
+        r.sessionId,
+        r.date,
+        r.governed,
+        r.isSubagent,
+        r.workspace,
+        r.calls,
+        r.totalTokens,
+        r.avgTokensPerCall,
+        r.peakPromptTokens,
+        r.inputTokens,
+        r.cacheReadTokens,
+        r.cacheWriteTokens,
+        r.outputTokens,
+        r.cacheHitRate,
+        r.cacheDrops,
+        r.slicedResults,
+        r.charsSavedInline,
+        r.proactivePrunes,
+        r.charsSavedPrune,
+        r.proactiveCompactions,
+        r.tokensCompacted,
+        r.compoundedTokensSaved,
+        r.effortAdjustments,
+        r.runawayHalts,
+        r.estCostUsd,
+        r.estCostCny,
+      ]
+        .map(csvCell)
+        .join(','),
+    )
+  }
+  return `${lines.join('\n')}\n`
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&#39;')
+}
+
+function safeEmbeddedJson(obj: unknown): string {
+  return JSON.stringify(obj)
+    .replace(/</gu, '\\u003c')
+    .replace(/>/gu, '\\u003e')
+    .replace(/&/gu, '\\u0026')
+    .replace(/\u2028/gu, '\\u2028')
+    .replace(/\u2029/gu, '\\u2029')
+}
+
+function fmtCompact(n: number): string {
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(Math.round(n))
+}
+
+function renderTrendSvg(daily: readonly DailyPoint[]): string {
+  const recent = daily.slice(-30)
+  if (recent.length === 0) {
+    return '<div class="empty">No daily session usage data yet.</div>'
+  }
+  const w = 760
+  const h = 220
+  const padL = 56
+  const padR = 46
+  const padT = 18
+  const padB = 34
+  const plotW = w - padL - padR
+  const plotH = h - padT - padB
+  const maxAvg = Math.max(10_000, ...recent.map((d) => d.avgTokensPerCall))
+  const stepX = recent.length > 1 ? plotW / (recent.length - 1) : plotW / 2
+
+  const tokPts = recent
+    .map((d, i) => {
+      const x = padL + (recent.length > 1 ? i * stepX : plotW / 2)
+      const y = padT + plotH - (d.avgTokensPerCall / maxAvg) * plotH
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
+
+  const cachePts = recent
+    .map((d, i) => {
+      const x = padL + (recent.length > 1 ? i * stepX : plotW / 2)
+      const y = padT + plotH - (d.cacheHitRate / 100) * plotH
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
+
+  const dots = recent
+    .map((d, i) => {
+      const x = padL + (recent.length > 1 ? i * stepX : plotW / 2)
+      const y = padT + plotH - (d.avgTokensPerCall / maxAvg) * plotH
+      const color = d.governedSessions > 0 ? '#10b981' : '#3b82f6'
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="${color}"><title>${escapeHtml(d.date)}: ${d.avgTokensPerCall.toLocaleString('en-US')} tok/call | cache ${d.cacheHitRate}% | ${d.calls} calls</title></circle>`
+    })
+    .join('')
+
+  const labelStep = Math.max(1, Math.ceil(recent.length / 6))
+  const xLabels = recent
+    .map((d, i) => {
+      if (i % labelStep !== 0 && i !== recent.length - 1) return ''
+      const x = padL + (recent.length > 1 ? i * stepX : plotW / 2)
+      return `<text x="${x.toFixed(1)}" y="${h - 10}" text-anchor="middle" class="axis">${escapeHtml(d.date.slice(5))}</text>`
+    })
+    .join('')
+
+  return `<svg viewBox="0 0 ${w} ${h}" class="chart-svg" role="img" aria-label="Daily Avg Tokens per Call and Cache Hit Rate">
+    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" class="grid"/>
+    <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" class="grid"/>
+    <text x="${padL - 8}" y="${padT + 8}" text-anchor="end" class="axis">${escapeHtml(fmtCompact(maxAvg))}</text>
+    <text x="${padL - 8}" y="${padT + plotH}" text-anchor="end" class="axis">0</text>
+    <text x="${w - padR + 8}" y="${padT + 8}" text-anchor="start" class="axis">100%</text>
+    <text x="${w - padR + 8}" y="${padT + plotH}" text-anchor="start" class="axis">0%</text>
+    <polyline fill="none" stroke="#3b82f6" stroke-width="2.2" points="${tokPts}"/>
+    <polyline fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="4 3" points="${cachePts}"/>
+    ${dots}
+    ${xLabels}
+  </svg>`
+}
+
+function renderBreakdownBars(b: SavingsBreakdown): string {
+  const items = [
+    { label: 'Inline Tool-Result Slicing (tools/post-execute)', val: b.inlineSlicingTokens, color: '#10b981' },
+    { label: 'Proactive Prefix Compaction (agent/pre-step)', val: b.compactionTokens, color: '#3b82f6' },
+    { label: 'Deterministic Tool-Result Prune (zero-LLM)', val: b.pruneTokens, color: '#8b5cf6' },
+    { label: 'Subagent Reasoning Effort Tiering (est.)', val: b.reasoningTieringEstTokens, color: '#f59e0b' },
+  ]
+  const maxVal = Math.max(1, ...items.map((x) => x.val))
+  return items
+    .map((x) => {
+      const pct = Math.min(100, Math.round((x.val / maxVal) * 100))
+      return `<div class="bar-row"><div class="bar-head"><span>${escapeHtml(x.label)}</span><strong>${escapeHtml(fmtCompact(x.val))} tok</strong></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${x.color}"></div></div></div>`
+    })
+    .join('')
+}
+
+/**
+ * Render a 100% self-contained, offline-ready interactive HTML BI dashboard
+ * (zero CDN dependencies, XSS-safe, optional CSP scriptNonce, built-in CSV/JSON export).
+ */
+export function renderBiHtml(report: BiReport, options?: RenderBiHtmlOptions): string {
+  const avgDelta =
+    report.comparison.avgTokensPerCallDeltaPct !== null
+      ? `${report.comparison.avgTokensPerCallDeltaPct > 0 ? '+' : ''}${report.comparison.avgTokensPerCallDeltaPct}%`
+      : 'Baseline only'
+  const p90Delta =
+    report.comparison.p90PeakPromptDeltaPct !== null
+      ? `${report.comparison.p90PeakPromptDeltaPct > 0 ? '+' : ''}${report.comparison.p90PeakPromptDeltaPct}%`
+      : '—'
+  const cacheDelta =
+    report.comparison.cacheHitRateDeltaPp !== null
+      ? `${report.comparison.cacheHitRateDeltaPp >= 0 ? '+' : ''}${report.comparison.cacheHitRateDeltaPp} pp`
+      : '—'
+  const nonceAttr =
+    options?.scriptNonce !== undefined && options.scriptNonce.length > 0
+      ? ` nonce="${escapeHtml(options.scriptNonce)}"`
+      : ''
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>dsh-token-governor BI Analytics Dashboard</title>
+<style>
+:root{--bg:#0b1120;--panel:#111827;--border:#1f2937;--text:#f3f4f6;--muted:#9ca3af;--accent:#10b981;--blue:#3b82f6;--amber:#f59e0b;--red:#ef4444}
+[data-theme="light"]{--bg:#f8fafc;--panel:#ffffff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
+.wrap{max-width:1280px;margin:0 auto;padding:24px}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px}
+h1{margin:0;font-size:22px;letter-spacing:-0.01em}
+.sub{color:var(--muted);font-size:13px;margin-top:4px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+button{background:var(--panel);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px}
+button:hover{border-color:var(--accent)}
+.grid-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:18px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
+.kpi-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em}
+.kpi-val{font-size:26px;font-weight:700;margin:6px 0 4px}
+.kpi-sub{font-size:12px;color:var(--muted)}
+.badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600}
+.badge-good{background:rgba(16,185,129,.16);color:#10b981}
+.badge-info{background:rgba(59,130,246,.16);color:#3b82f6}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin-bottom:18px}
+h2{margin:0 0 12px;font-size:15px}
+.chart-svg{width:100%;height:auto;display:block}
+.grid{stroke:var(--border);stroke-width:1}
+.axis{fill:var(--muted);font-size:11px}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+.bar-row{margin-bottom:12px}
+.bar-head{display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px}
+.bar-track{height:9px;background:var(--border);border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px}
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px;align-items:center}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.table-wrap{overflow-x:auto}
+.empty{padding:24px;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>dsh-token-governor — Token Governance &amp; BI Savings Report</h1>
+      <div class="sub">Generated ${escapeHtml(report.generatedAt)} · Scanned ${report.scannedFiles.toLocaleString('en-US')} session logs (${report.overall.sessions.toLocaleString('en-US')} active, ${report.overall.calls.toLocaleString('en-US')} LLM calls) · Ledger sessions: ${report.ledgerSessions.toLocaleString('en-US')}</div>
+    </div>
+    <div class="actions">
+      <button id="btn-theme" type="button">Toggle Theme</button>
+      <button id="btn-csv" type="button">Export CSV (Top 100)</button>
+      <button id="btn-json" type="button">Export JSON</button>
+    </div>
+  </header>
+
+  <section class="grid-kpi">
+    <div class="card">
+      <div class="kpi-label">Avg Tokens / Call (Before → After)</div>
+      <div class="kpi-val">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.avgTokensPerCall : report.overall.avgTokensPerCall))}</div>
+      <div class="kpi-sub">Baseline: ${escapeHtml(fmtCompact(report.before.avgTokensPerCall))} · Delta: <span class="badge badge-good">${escapeHtml(avgDelta)}</span></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">P90 Peak Context Window</div>
+      <div class="kpi-val">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.p90PeakPrompt : report.overall.p90PeakPrompt))}</div>
+      <div class="kpi-sub">Baseline P90: ${escapeHtml(fmtCompact(report.before.p90PeakPrompt))} · Delta: <span class="badge badge-info">${escapeHtml(p90Delta)}</span></div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">KV Prefix Cache Hit Rate</div>
+      <div class="kpi-val">${(report.after.calls > 0 ? report.after.cacheHitRate : report.overall.cacheHitRate).toFixed(1)}%</div>
+      <div class="kpi-sub">Baseline: ${report.before.cacheHitRate.toFixed(1)}% · Shift: ${escapeHtml(cacheDelta)}</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Compounded Tokens Saved &amp; Est. Value</div>
+      <div class="kpi-val">${escapeHtml(fmtCompact(report.savingsBreakdown.totalCompoundedTokens))}</div>
+      <div class="kpi-sub">Est. saved: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · Total spend: ¥${report.overall.estCostCny.toFixed(2)}</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <h2>Daily Avg Tokens / Call &amp; KV Cache Hit Trend (Last 30 Days)</h2>
+      ${renderTrendSvg(report.daily)}
+      <div class="legend">
+        <span><i class="dot" style="background:#3b82f6"></i>Baseline Avg Tok/Call</span>
+        <span><i class="dot" style="background:#10b981"></i>Governed Avg Tok/Call</span>
+        <span><i class="dot" style="background:#f59e0b"></i>KV Cache Hit % (dashed)</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Governance Savings Breakdown (Compounded Prompt + Reasoning)</h2>
+      ${renderBreakdownBars(report.savingsBreakdown)}
+      <div class="kpi-sub" style="margin-top:14px">Reference pricing: $${report.pricing.uncachedInputPerM}/M uncached in · $${report.pricing.cacheReadPerM}/M cache read · $${report.pricing.outputPerM}/M out (1 USD = ¥${report.pricing.usdToCnyRate}).</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Top Sessions Drill-Down (Top 100 by Total Tokens)</h2>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="Filter by session ID or workspace..."/>
+      <select id="mode">
+        <option value="all">All Sessions</option>
+        <option value="governed">Governed Only</option>
+        <option value="baseline">Baseline Only</option>
+        <option value="subagent">Subagents Only</option>
+      </select>
+      <span id="row-count" class="sub"></span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th data-k="date">Date</th>
+            <th data-k="sessionId">Session</th>
+            <th data-k="governed">Mode</th>
+            <th data-k="calls" class="num">Calls</th>
+            <th data-k="avgTokensPerCall" class="num">Avg Tok/Call</th>
+            <th data-k="peakPromptTokens" class="num">Peak Prompt</th>
+            <th data-k="cacheHitRate" class="num">Cache Hit %</th>
+            <th data-k="compoundedTokensSaved" class="num">Saved Tok</th>
+            <th data-k="estCostCny" class="num">Est. ¥</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+<script${nonceAttr}>
+const REPORT = ${safeEmbeddedJson(report)};
+let sortKey = 'totalTokens', sortAsc = false;
+const tbody = document.getElementById('tbody');
+const qEl = document.getElementById('q');
+const modeEl = document.getElementById('mode');
+const countEl = document.getElementById('row-count');
+function fmt(n){ return Number(n||0).toLocaleString('en-US'); }
+function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function renderTable(){
+  const q = qEl.value.trim().toLowerCase();
+  const m = modeEl.value;
+  const rows = REPORT.topSessions.filter(r => {
+    if (m === 'governed' && !r.governed) return false;
+    if (m === 'baseline' && r.governed) return false;
+    if (m === 'subagent' && !r.isSubagent) return false;
+    if (q && !(r.sessionId.toLowerCase().includes(q) || r.workspace.toLowerCase().includes(q))) return false;
+    return true;
+  }).sort((a,b) => {
+    const va = a[sortKey], vb = b[sortKey];
+    if (va === vb) return 0;
+    return (va < vb ? -1 : 1) * (sortAsc ? 1 : -1);
+  });
+  countEl.textContent = rows.length + ' session(s) shown';
+  tbody.innerHTML = rows.map(r => '<tr>'
+    + '<td>' + esc(r.date) + '</td>'
+    + '<td title="' + esc(r.workspace || r.sessionId) + '">' + esc(r.sessionId.slice(0, 28)) + (r.isSubagent ? ' <span class="badge badge-info">sub</span>' : '') + '</td>'
+    + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + (r.governed ? 'Governed' : 'Baseline') + '</span></td>'
+    + '<td class="num">' + fmt(r.calls) + '</td>'
+    + '<td class="num">' + fmt(r.avgTokensPerCall) + '</td>'
+    + '<td class="num">' + fmt(r.peakPromptTokens) + '</td>'
+    + '<td class="num">' + r.cacheHitRate.toFixed(1) + '%</td>'
+    + '<td class="num">' + fmt(r.compoundedTokensSaved) + '</td>'
+    + '<td class="num">¥' + r.estCostCny.toFixed(2) + '</td>'
+    + '</tr>').join('');
+}
+document.querySelectorAll('th[data-k]').forEach(th => th.addEventListener('click', () => {
+  const k = th.getAttribute('data-k');
+  sortAsc = sortKey === k ? !sortAsc : false;
+  sortKey = k;
+  renderTable();
+}));
+qEl.addEventListener('input', renderTable);
+modeEl.addEventListener('change', renderTable);
+document.getElementById('btn-theme').addEventListener('click', () => {
+  document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'light' ? '' : 'light';
+});
+function download(name, mime, text){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: mime }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json', JSON.stringify(REPORT, null, 2)));
+document.getElementById('btn-csv').addEventListener('click', () => {
+  const cols = ['sessionId','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','compoundedTokensSaved','estCostUsd','estCostCny'];
+  const csv = [cols.join(',')].concat(REPORT.topSessions.map(r => cols.map(c => {
+    let s = String(r[c] ?? '');
+    if (/^[\\t\\r\\n]|^\\s*[=+\\-@]/.test(s)) s = "'" + s;
+    return /[",\\r\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }).join(','))).join('\\n');
+  download('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv);
+});
+renderTable();
+</script>
+</body>
+</html>
+`
+}

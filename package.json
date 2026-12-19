@@ -17,6 +17,9 @@
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-token-governor": "./lib/cli.js"
+  },
   "icon": "icon.svg",
   "exports": {
     ".": {
