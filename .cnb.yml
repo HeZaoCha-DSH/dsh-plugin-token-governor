@@ -1,7 +1,7 @@
-# CNB Cloud Native Build pipeline for dsh-context-governor:
+# CNB Cloud Native Build pipeline for dsh-token-governor:
 # - Multi-arch (linux amd64 + arm64) & multi-Node (Node 22 + Node 24) quality gates
 # - Automated Conventional Commits semantic tagging (cnbcool/git-auto-tag)
-# - Tag-driven ("v*") immutable release verification, CNB public npm registry publish, and Git Release creation (git:release)
+# - Tag-driven ("v*") immutable release verification, dual-registry publish (CNB public npm + global npmjs.org), and Git Release creation (git:release)
 
 .verify-script: &verify-script
   name: install, build, typecheck, lint, per-file coverage (>=90%), and isolated tarball subprocess check
@@ -105,7 +105,7 @@ main:
 
 "v*":
   tag_push:
-    - name: release-publish-npm-and-git-release
+    - name: release-publish-dual-npm-and-git-release
       runner:
         tags: cnb:arch:amd64
         cpus: 4
@@ -127,16 +127,43 @@ main:
             pnpm run test:coverage
             pnpm run package:check
             node scripts/extract-release-notes.mjs "$CNB_BRANCH"
-        - name: publish package to CNB public npm registry
+        - name: publish package to CNB public npm registry (idempotent)
           script: |
             set -eu
+            PKG_NAME="$(node -p "require('./package.json').name")"
+            PKG_VER="$(node -p "require('./package.json').version")"
             REGISTRY="https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/"
+            if npm view "${PKG_NAME}@${PKG_VER}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "${PKG_NAME}@${PKG_VER} is already published on CNB registry — skipping."
+              exit 0
+            fi
             AUTH_HOST="//npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/:_authToken=${CNB_TOKEN}"
             TMP_NPMRC="$(mktemp)"
             trap 'rm -f "$TMP_NPMRC"' EXIT
             printf "registry=%s\n%s\nalways-auth=true\n" "$REGISTRY" "$AUTH_HOST" > "$TMP_NPMRC"
             npm publish --ignore-scripts --userconfig "$TMP_NPMRC" --registry "$REGISTRY" --access public
-            echo "Published dsh-context-governor@${CNB_BRANCH} to ${REGISTRY}"
+            echo "Published ${PKG_NAME}@${PKG_VER} to ${REGISTRY}"
+        - name: publish package to global npmjs.org registry (idempotent)
+          imports:
+            - https://cnb.cool/he.zaocha/Harness-Agent/secrets/-/blob/main/npm.yml
+          script: |
+            set -eu
+            PKG_NAME="$(node -p "require('./package.json').name")"
+            PKG_VER="$(node -p "require('./package.json').version")"
+            if [ -z "${NPM_TOKEN:-}" ]; then
+              echo "NPM_TOKEN is empty in https://cnb.cool/he.zaocha/Harness-Agent/secrets/-/blob/main/npm.yml — skipping npmjs.org publish."
+              echo "Add NPM_TOKEN to npm.yml and rebuild this tag pipeline to publish ${PKG_NAME}@${PKG_VER} to https://registry.npmjs.org/."
+              exit 0
+            fi
+            if npm view "${PKG_NAME}@${PKG_VER}" version --registry "https://registry.npmjs.org/" >/dev/null 2>&1; then
+              echo "${PKG_NAME}@${PKG_VER} is already published on npmjs.org — skipping."
+              exit 0
+            fi
+            TMP_NPMJS_RC="$(mktemp)"
+            trap 'rm -f "$TMP_NPMJS_RC"' EXIT
+            printf "registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=%s\nalways-auth=true\n" "$NPM_TOKEN" > "$TMP_NPMJS_RC"
+            npm publish --ignore-scripts --userconfig "$TMP_NPMJS_RC" --registry "https://registry.npmjs.org/" --access public
+            echo "Published ${PKG_NAME}@${PKG_VER} to https://registry.npmjs.org/"
         - name: create traceable CNB Git Release
           type: git:release
           options:

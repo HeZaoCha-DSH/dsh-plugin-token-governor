@@ -1,14 +1,14 @@
-# dsh-context-governor
+# dsh-token-governor
 
 Open-source session context ceiling, oversized tool-result spill, adaptive reasoning tiering, and KV cache-drop governance plugin for **DeepSeek Harness (DSH) 0.3**.
 
 面向 **DeepSeek Harness (DSH) 0.3** 的开源会话上下文与省 Token 治理插件：**零额外模型工具 Schema 开销（0 Prompt Token 膨胀）**，跨平台纯 TypeScript ESM 实现。
 
-## Why `dsh-context-governor`?
+## Why `dsh-token-governor`?
 
 On 1M-context models, default compaction waits until ~800K tokens (`contextWindow × 0.8`), turning multi-step coding sessions into an $O(N^2)$ token snowball while large `run_code` / shell outputs sit permanently in history and `reasoningEffort: max` burns hidden CoT tokens on subagents and mechanical tail loops.
 
-`dsh-context-governor` solves all four without registering a single model-facing tool:
+`dsh-token-governor` solves all four without registering a single model-facing tool:
 
 1. **Discrete Watermark Compaction (`agent/pre-step`)**: Keeps **0 prefix mutations** below the ceiling (`180,000` tokens for root sessions, `110,000` for subagents) to preserve 98%+ KV cache hits, then runs `ctx.toolResultPruner` first and balanced `ctx.compaction.compactRegion` only if needed.
 2. **Oversized Tool-Result Spill & Cap (`tools/post-execute`)**: Spills top-level non-exempt tool outputs above `20,000` code points to `ctx.spillStore` (best-effort, skipping `read` and nested `run_code` calls) and keeps a surrogate-safe head (`12,000`) + locator hint + tail (`4,000`) inline while preserving multimodal block order.
@@ -24,16 +24,16 @@ On 1M-context models, default compaction waits until ~800K tokens (`contextWindo
    ```text
    https://cnb.cool/he.zaocha/Harness-Agent/dsh-plugin-market/-/git/raw/main/index.json
    ```
-3. Search **`dsh-context-governor`** (or **会话上下文与 Token 治理守卫**) and click **Install**.
+3. Search **`dsh-token-governor`** (or **会话上下文与 Token 治理守卫**) and click **Install**.
 
 ### Via `dsh` CLI
 
 ```sh
-# Option A: Pin directly to the immutable CNB release tarball (coexists seamlessly with npmjs.org plugins)
-dsh plugin --profile <profile-name> add "https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/dsh-context-governor/-/dsh-context-governor-1.0.0.tgz"
+# Option A: Install directly from global npmjs.org (once published with NPM_TOKEN)
+dsh plugin --profile <profile-name> add dsh-token-governor
 
-# Option B: Install via the CNB public npm registry
-dsh plugin --profile <profile-name> add dsh-context-governor@1.0.0 --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/
+# Option B: Install from the CNB public npm registry (or immutable release tarball)
+dsh plugin --profile <profile-name> add dsh-token-governor --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/
 ```
 
 ## Slash Commands (0 Prompt Token Cost)

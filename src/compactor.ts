@@ -247,7 +247,7 @@ export async function governPreStepCompaction(
           refreshMeasurement()
         }
       } catch (err) {
-        deps.warn?.(`dsh-context-governor: toolResultPruner failed: ${err instanceof Error ? err.message : String(err)}`)
+        deps.warn?.(`dsh-token-governor: toolResultPruner failed: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
 
@@ -269,7 +269,7 @@ export async function governPreStepCompaction(
             refreshMeasurement()
             options?.checkedGenerations?.set(agent.session, generationKey())
           } catch (err) {
-            deps.warn?.(`dsh-context-governor: compactRegion failed: ${err instanceof Error ? err.message : String(err)}`)
+            deps.warn?.(`dsh-token-governor: compactRegion failed: ${err instanceof Error ? err.message : String(err)}`)
           }
         }
       }

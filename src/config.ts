@@ -66,22 +66,22 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
 export function assertValidConfig(config: Config): void {
   if (config.maxContextTokens > 0 && config.retainRecentTokens >= config.maxContextTokens) {
     throw new RangeError(
-      `dsh-context-governor: retainRecentTokens (${config.retainRecentTokens}) must be strictly less than maxContextTokens (${config.maxContextTokens})`,
+      `dsh-token-governor: retainRecentTokens (${config.retainRecentTokens}) must be strictly less than maxContextTokens (${config.maxContextTokens})`,
     )
   }
   if (config.subagentMaxContextTokens > 0 && config.subagentRetainRecentTokens >= config.subagentMaxContextTokens) {
     throw new RangeError(
-      `dsh-context-governor: subagentRetainRecentTokens (${config.subagentRetainRecentTokens}) must be strictly less than subagentMaxContextTokens (${config.subagentMaxContextTokens})`,
+      `dsh-token-governor: subagentRetainRecentTokens (${config.subagentRetainRecentTokens}) must be strictly less than subagentMaxContextTokens (${config.subagentMaxContextTokens})`,
     )
   }
   if (config.maxToolResultChars > 0 && config.toolResultHeadChars + config.toolResultTailChars >= config.maxToolResultChars) {
     throw new RangeError(
-      `dsh-context-governor: toolResultHeadChars (${config.toolResultHeadChars}) + toolResultTailChars (${config.toolResultTailChars}) must be strictly less than maxToolResultChars (${config.maxToolResultChars})`,
+      `dsh-token-governor: toolResultHeadChars (${config.toolResultHeadChars}) + toolResultTailChars (${config.toolResultTailChars}) must be strictly less than maxToolResultChars (${config.maxToolResultChars})`,
     )
   }
   if (config.maxTurnSteps > 0 && config.warnTurnSteps > config.maxTurnSteps) {
     throw new RangeError(
-      `dsh-context-governor: warnTurnSteps (${config.warnTurnSteps}) cannot exceed maxTurnSteps (${config.maxTurnSteps})`,
+      `dsh-token-governor: warnTurnSteps (${config.warnTurnSteps}) cannot exceed maxTurnSteps (${config.maxTurnSteps})`,
     )
   }
 }

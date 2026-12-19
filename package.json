@@ -1,5 +1,5 @@
 {
-  "name": "dsh-context-governor",
+  "name": "dsh-token-governor",
   "version": "1.0.0",
   "type": "module",
   "sideEffects": false,

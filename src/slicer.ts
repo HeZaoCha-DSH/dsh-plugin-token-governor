@@ -242,7 +242,7 @@ export async function sliceToolResultContent(
       ref !== undefined
         ? ` Full output (${ref.bytes} bytes) saved to ${sanitizeInlineLabel(String(ref.locator), 256)} — ${sanitizeInlineLabel(ref.retrievalHint, 256)}`
         : ''
-    return `\n\n… [dsh-context-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] …\n\n`
+    return `\n\n… [dsh-token-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] …\n\n`
   }
 
   // Pre-spill shrink check: never write an orphan spill file if slicing cannot reduce inline size.

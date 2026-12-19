@@ -221,7 +221,7 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
     stats.promptTokensTotal > 0 ? ((stats.cacheReadTokens / stats.promptTokensTotal) * 100).toFixed(1) : '0.0'
   const ceilingLabel = ceiling > 0 ? `${ceiling.toLocaleString('en-US')} tok` : 'disabled'
   return [
-    `[dsh-context-governor] Session ${sanitizeDisplayId(stats.sessionId)}`,
+    `[dsh-token-governor] Session ${sanitizeDisplayId(stats.sessionId)}`,
     `- Pressure       : ${surface.toLocaleString('en-US')} tok / ceiling ${ceilingLabel} (peak prompt ${stats.peakPromptTokens.toLocaleString('en-US')} tok)`,
     `- Calls          : ${stats.steps} steps (current turn #${stats.currentTurn}: ${stats.currentTurnSteps} steps)`,
     `- Cumulative     : ${stats.totalTokens.toLocaleString('en-US')} total | ${stats.inputTokens.toLocaleString('en-US')} uncached in | ${stats.cacheReadTokens.toLocaleString('en-US')} cache read (${cacheRate}%) | ${stats.cacheWriteTokens.toLocaleString('en-US')} cache write | ${stats.outputTokens.toLocaleString('en-US')} out`,

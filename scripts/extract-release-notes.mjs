@@ -40,10 +40,10 @@ if (!notes) {
     }).trim()
     notes = `### Changes in ${rawTag}\n\n${log}`
   } catch {
-    notes = `Release ${rawTag} of dsh-context-governor.`
+    notes = `Release ${rawTag} of dsh-token-governor.`
   }
 }
 
-const footer = `\n\n---\n\n### Quick Install\n\n\`\`\`sh\ndsh plugin --profile <name> add dsh-context-governor@${cleanVer} --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/\n\`\`\`\n`
+const footer = `\n\n---\n\n### Quick Install\n\n\`\`\`sh\n# Global npmjs.org\ndsh plugin --profile <name> add dsh-token-governor@${cleanVer}\n\n# CNB public npm registry\ndsh plugin --profile <name> add dsh-token-governor@${cleanVer} --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/\n\`\`\`\n`
 writeFileSync(outPath, `${notes}${footer}`, 'utf8')
 console.log(`extract-release-notes ok -> LATEST_CHANGELOG.md (${rawTag})`)

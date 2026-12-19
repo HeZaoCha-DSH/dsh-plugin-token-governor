@@ -269,7 +269,7 @@ export function apply(ctx: Context, config: Config): void {
       } catch (err) {
         logWarn(
           ctx,
-          `dsh-context-governor: sliceToolResultContent failed for ${exec.name}: ${err instanceof Error ? err.message : String(err)}`,
+          `dsh-token-governor: sliceToolResultContent failed for ${exec.name}: ${err instanceof Error ? err.message : String(err)}`,
         )
         return decision
       }
@@ -298,7 +298,7 @@ export function apply(ctx: Context, config: Config): void {
 
       // Hard per-turn runaway circuit breaker (preserves queued next-turn inbox).
       if (config.maxTurnSteps > 0 && step > config.maxTurnSteps) {
-        const reason = `dsh-context-governor: halted runaway turn #${turn} at step ${step} (maxTurnSteps=${config.maxTurnSteps})`
+        const reason = `dsh-token-governor: halted runaway turn #${turn} at step ${step} (maxTurnSteps=${config.maxTurnSteps})`
         logWarn(ctx, reason)
         try {
           agent.cancel({ kind: 'hook', reason }, { keepInbox: true })
@@ -424,7 +424,7 @@ export function apply(ctx: Context, config: Config): void {
       if (drop.dropped && drop.cause === 'system-prompt-mutated') {
         logWarn(
           ctx,
-          `dsh-context-governor: KV cache drop (-${drop.lostTokens} tokens) in ${session.id} after mid-session system prompt rewrite`,
+          `dsh-token-governor: KV cache drop (-${drop.lostTokens} tokens) in ${session.id} after mid-session system prompt rewrite`,
         )
       }
     }
@@ -470,7 +470,7 @@ export function apply(ctx: Context, config: Config): void {
         const measured = getTokenMeter()?.measure(session)?.totalTokens
         return {
           kind: 'success',
-          text: `[dsh-context-governor] Telemetry counters reset.\n${formatStatusReport(fresh, ceiling, measured)}`,
+          text: `[dsh-token-governor] Telemetry counters reset.\n${formatStatusReport(fresh, ceiling, measured)}`,
         }
       }
 
@@ -478,13 +478,13 @@ export function apply(ctx: Context, config: Config): void {
         if (!config.enabled) {
           return {
             kind: 'error',
-            text: '[dsh-context-governor] Governor is disabled (enabled: false).',
+            text: '[dsh-token-governor] Governor is disabled (enabled: false).',
           }
         }
         if (getPruner() === undefined) {
           return {
             kind: 'error',
-            text: '[dsh-context-governor] toolResultPruner service is not mounted in this profile.',
+            text: '[dsh-token-governor] toolResultPruner service is not mounted in this profile.',
           }
         }
         // DSH V4 session logs forbid appending tool/result replacements outside an open turn;
@@ -492,7 +492,7 @@ export function apply(ctx: Context, config: Config): void {
         pendingManualPrunes.add(session)
         return {
           kind: 'success',
-          text: '[dsh-context-governor] Armed deterministic tool-result prune for the next turn step.',
+          text: '[dsh-token-governor] Armed deterministic tool-result prune for the next turn step.',
         }
       }
 
@@ -500,33 +500,33 @@ export function apply(ctx: Context, config: Config): void {
         if (inv.agent.status === 'running' || inFlightCompactions.has(session.id)) {
           return {
             kind: 'error',
-            text: '[dsh-context-governor] Session is currently running a turn or compaction; retry /token-guard compact when idle.',
+            text: '[dsh-token-governor] Session is currently running a turn or compaction; retry /token-guard compact when idle.',
           }
         }
         const compaction = getCompaction()
         if (compaction?.compactNow === undefined) {
           return {
             kind: 'error',
-            text: '[dsh-context-governor] compaction.compactNow service is not mounted in this profile.',
+            text: '[dsh-token-governor] compaction.compactNow service is not mounted in this profile.',
           }
         }
         inFlightCompactions.add(session.id)
         try {
           const res = await compaction.compactNow(inv.agent, inv.signal, inv.commandId)
           if (res === null) {
-            return { kind: 'success', text: '[dsh-context-governor] No compactable history span available.' }
+            return { kind: 'success', text: '[dsh-token-governor] No compactable history span available.' }
           }
           const postStats = ledger.getOrCreate(session.id)
           postStats.proactiveCompactions += 1
           postStats.tokensCompacted += res.shadowedTokenCount
           return {
             kind: 'success',
-            text: `[dsh-context-governor] Compacted ${res.shadowedTokenCount.toLocaleString('en-US')} surface tokens.`,
+            text: `[dsh-token-governor] Compacted ${res.shadowedTokenCount.toLocaleString('en-US')} surface tokens.`,
           }
         } catch (err) {
           return {
             kind: 'error',
-            text: `[dsh-context-governor] Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
+            text: `[dsh-token-governor] Compaction failed: ${err instanceof Error ? err.message : String(err)}`,
           }
         } finally {
           inFlightCompactions.delete(session.id)
@@ -535,7 +535,7 @@ export function apply(ctx: Context, config: Config): void {
 
       return {
         kind: 'error',
-        text: '[dsh-context-governor] Unknown subcommand. Usage: /token-guard [status | prune | compact | reset]',
+        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | prune | compact | reset]',
       }
     },
   })

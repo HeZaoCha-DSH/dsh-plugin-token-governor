@@ -2,7 +2,7 @@
 
 ## Scope and Trust Model
 
-`dsh-context-governor` runs inside the DeepSeek Harness (DSH) Host process as an installed Cordis plugin bundle:
+`dsh-token-governor` runs inside the DeepSeek Harness (DSH) Host process as an installed Cordis plugin bundle:
 
 - **Zero external network access**: The plugin opens no sockets, performs no telemetry uploads, and makes no HTTP calls.
 - **Delegated spill storage**: Oversized tool outputs are persisted exclusively through the host-owned `ctx.spillStore` service (`@deepseek-ai/dsh-spill`), which enforces session-scoped private permissions (`0700`/`0600`) and collision-safe filenames. When `ctx.spillStore` is absent or rejects, the plugin degrades in memory without writing to the filesystem directly.

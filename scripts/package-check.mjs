@@ -15,7 +15,7 @@ export function validateManifest(pkg) {
   const problems = []
   const fail = (msg) => problems.push(msg)
 
-  if (pkg?.name !== 'dsh-context-governor') fail(`name must be "dsh-context-governor" (got "${String(pkg?.name)}")`)
+  if (pkg?.name !== 'dsh-token-governor') fail(`name must be "dsh-token-governor" (got "${String(pkg?.name)}")`)
   if (pkg?.private === true) fail('package must not be private for DSH Plugin Market indexing')
   if (pkg?.type !== 'module') fail('type must be "module"')
   if (pkg?.sideEffects !== false) fail('sideEffects must be false')
@@ -102,7 +102,7 @@ export function checkDirectory(rootDir) {
 
   if (hasFile('cordis.patch.yml')) {
     const patch = readFileSync(join(rootDir, 'cordis.patch.yml'), 'utf8')
-    if (!patch.includes('dsh-context-governor')) fail('cordis.patch.yml must reference dsh-context-governor')
+    if (!patch.includes('dsh-token-governor')) fail('cordis.patch.yml must reference dsh-token-governor')
   }
 
   for (const loc of ['locale/zh.json', 'locale/en.json']) {
