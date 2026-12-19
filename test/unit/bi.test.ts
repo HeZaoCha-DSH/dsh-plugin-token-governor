@@ -273,6 +273,30 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(fallbackRow?.isSubagent).toBe(true)
     const dupRow = report.topSessions.find((r) => r.sessionId === 'dup-sess')
     expect(dupRow?.calls).toBe(2)
+
+    // Verify local-time date formatting and latest activity timestamp override old createdAt header
+    const resumedDir = await mkdtemp(join(tmpdir(), 'dsh-bi-resumed-'))
+    tempDirs.push(resumedDir)
+    const oldCreatedAt = Date.parse('2026-11-20T12:00:00Z')
+    const latestEventTime = Date.parse('2026-12-19T20:11:28Z')
+    await writeFile(
+      join(resumedDir, 'resumed.jsonl'),
+      [
+        JSON.stringify({ id: 'resumed-sess', createdAt: oldCreatedAt }),
+        JSON.stringify({
+          type: 'assistant/message',
+          time: latestEventTime,
+          data: { usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 200 } },
+        }),
+      ].join('\n'),
+      'utf8',
+    )
+    const resumedReport = await buildBiReport({ sessionsDir: resumedDir, ledgerPath: null, scanCachePath: null })
+    const resumedRow = resumedReport.topSessions.find((r) => r.sessionId === 'resumed-sess')
+    expect(resumedRow?.timestampMs).toBe(latestEventTime)
+    const d = new Date(latestEventTime)
+    const expectedLocal = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    expect(resumedRow?.date).toBe(expectedLocal)
   })
 
   it('aborts ZSTD decompression bombs by output cap and expansion ratio, and persists disk scan cache', async () => {
@@ -384,7 +408,7 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     await writeFile(
       poisonedCache,
       JSON.stringify({
-        v: 1,
+        v: 2,
         entries: {
           __proto__: { polluted: true },
           'bad-type': 'not-an-object',

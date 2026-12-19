@@ -43,6 +43,11 @@ window.__ModuleLoader__.load({
         healthDays: '统计天数',
         healthDaysVal: '{n} 天',
         breakdownTitle: '各治理机制复利节省拆解',
+        trendTitle: '近 30 天每日单次均耗与 KV 缓存命中趋势',
+        legBase: '基线均耗',
+        legGov: '治理后均耗',
+        legCache: '缓存命中%',
+        trendEmpty: '暂无每日趋势数据。',
         mechInline: '大输出语义切片落盘',
         mechPrune: '旧工具结果主动裁剪',
         mechCompact: '高水位早期压缩',
@@ -110,6 +115,11 @@ window.__ModuleLoader__.load({
         healthDays: 'Active Days',
         healthDaysVal: '{n}d',
         breakdownTitle: 'Compounded Savings Breakdown by Mechanism',
+        trendTitle: '30-Day Daily Avg Tokens/Call & KV Cache Trend',
+        legBase: 'Baseline Avg',
+        legGov: 'Governed Avg',
+        legCache: 'KV Cache %',
+        trendEmpty: 'No daily trend data yet.',
         mechInline: 'Semantic Tool-Output Slicing',
         mechPrune: 'Proactive Tool-Result Prune',
         mechCompact: 'Watermark Early Compaction',
@@ -159,6 +169,60 @@ window.__ModuleLoader__.load({
       if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`
       if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`
       return String(Math.round(v))
+    }
+
+    function fmtLocalDateTime(ms) {
+      if (!Number.isFinite(ms) || ms <= 0) return ''
+      const d = new Date(ms)
+      const p = (v) => String(v).padStart(2, '0')
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+    }
+
+    function DailyTrendChart({ daily, dict }) {
+      const recent = Array.isArray(daily) ? daily.slice(-30) : []
+      if (recent.length === 0) {
+        return h('div', { style: { padding: '18px 0', textAlign: 'center', fontSize: 12, color: TEXT_MUT } }, dict.trendEmpty)
+      }
+      const W = 560, H = 160, padL = 46, padR = 38, padT = 14, padB = 24
+      const plotW = W - padL - padR, plotH = H - padT - padB
+      const maxAvg = Math.max(10_000, ...recent.map((d) => d.avgTokensPerCall || 0))
+      const xAt = (i) => padL + (recent.length === 1 ? plotW / 2 : (i / (recent.length - 1)) * plotW)
+      const yAvg = (v) => padT + plotH - (Math.min(maxAvg, v || 0) / maxAvg) * plotH
+      const yPct = (v) => padT + plotH - (Math.min(100, Math.max(0, v || 0)) / 100) * plotH
+      const avgPts = recent.map((d, i) => `${xAt(i).toFixed(1)},${yAvg(d.avgTokensPerCall).toFixed(1)}`).join(' ')
+      const cachePts = recent.map((d, i) => `${xAt(i).toFixed(1)},${yPct(d.cacheHitRate).toFixed(1)}`).join(' ')
+      const xStep = Math.max(1, Math.ceil(recent.length / 6))
+      return h('div', null,
+        h('svg', { viewBox: `0 0 ${W} ${H}`, style: { width: '100%', height: 'auto', display: 'block' }, role: 'img', 'aria-label': dict.trendTitle },
+          [0, 0.5, 1].map((t) => {
+            const y = (padT + plotH * (1 - t)).toFixed(1)
+            return h('g', { key: t },
+              h('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: STROKE, strokeWidth: 1 }),
+              h('text', { x: padL - 6, y: Number(y) + 3, textAnchor: 'end', fill: TEXT_MUT, fontSize: 10 }, fmtCompact(maxAvg * t)),
+              h('text', { x: W - padR + 5, y: Number(y) + 3, textAnchor: 'start', fill: TEXT_MUT, fontSize: 10 }, `${Math.round(t * 100)}%`),
+            )
+          }),
+          h('polyline', { fill: 'none', stroke: ACCENT_INFO, strokeWidth: 2, points: avgPts }),
+          h('polyline', { fill: 'none', stroke: ACCENT_WARN, strokeWidth: 1.6, strokeDasharray: '4 3', points: cachePts }),
+          recent.map((d, i) =>
+            h('circle', {
+              key: d.date,
+              cx: xAt(i).toFixed(1),
+              cy: yAvg(d.avgTokensPerCall).toFixed(1),
+              r: 3.2,
+              fill: d.governedSessions > 0 ? ACCENT_GOOD : ACCENT_INFO,
+            }, h('title', null, `${d.date} · Avg ${fmtCompact(d.avgTokensPerCall)} · Cache ${d.cacheHitRate}% · Calls ${d.calls}`)),
+          ),
+          recent.map((d, i) => (i % xStep === 0 || i === recent.length - 1)
+            ? h('text', { key: `x-${d.date}`, x: xAt(i).toFixed(1), y: H - 6, textAnchor: 'middle', fill: TEXT_MUT, fontSize: 10 }, d.date.slice(5))
+            : null),
+        ),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 11, color: TEXT_MUT, marginTop: 6 } },
+          h('span', null, h('i', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: ACCENT_INFO, marginRight: 4 } }), dict.legBase),
+          h('span', null, h('i', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: ACCENT_GOOD, marginRight: 4 } }), dict.legGov),
+          h('span', null, h('i', { style: { display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: ACCENT_WARN, marginRight: 4 } }), dict.legCache),
+        ),
+      )
     }
 
     function resolveInitialLang(defaultLocale) {
@@ -459,6 +523,11 @@ window.__ModuleLoader__.load({
         [dict.mechCompact, sb.compactionTokens || 0, '#8b5cf6'],
         [dict.mechReason, sb.reasoningTieringEstTokens || 0, '#f59e0b'],
       ]
+      const trendCard = h('div', { style: { padding: '12px 14px', borderRadius: 9, border: `1px solid ${STROKE}`, background: BG_ELEVATED } },
+        h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 8 } }, dict.trendTitle),
+        h(DailyTrendChart, { daily: report.daily, dict }),
+      )
+
       const breakdown = h('div', { style: { padding: '12px 14px', borderRadius: 9, border: `1px solid ${STROKE}` } },
         h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 10 } }, dict.breakdownTitle),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 } },
@@ -538,7 +607,7 @@ window.__ModuleLoader__.load({
                 ? h('tr', null, h('td', { colSpan: cols.length, style: { padding: 20, textAlign: 'center', color: TEXT_MUT, fontSize: 12 } }, dict.emptyRows))
                 : pageRows.map((r) => h('tr', { key: r.sessionId },
                     h('td', { style: tdStyle('left'), title: `${r.sessionId}${r.workspace ? ` (${r.workspace})` : ''}` }, r.sessionId.length > 26 ? `${r.sessionId.slice(0, 26)}…` : r.sessionId),
-                    h('td', { style: tdStyle('left') }, r.date),
+                    h('td', { style: tdStyle('left'), title: fmtLocalDateTime(r.timestampMs) || r.date }, fmtLocalDateTime(r.timestampMs) || r.date),
                     h('td', { style: tdStyle('left') }, r.governed ? pill(dict.badgeGov, 'rgba(16,185,129,0.16)', '#10b981') : pill(dict.badgeBase, 'rgba(59,130,246,0.16)', '#3b82f6')),
                     h('td', { style: tdStyle('left') }, r.isSubagent ? dict.badgeSub : dict.badgeRoot),
                     h('td', { style: tdStyle('right') }, (r.calls || 0).toLocaleString()),
@@ -570,7 +639,7 @@ window.__ModuleLoader__.load({
         ),
       )
 
-      return h('section', { className: 'dsh-tg-root', style: wrapStyle, 'data-dsh-token-governor-bi': '1' }, styleEl, header, kpiGrid, healthStrip, breakdown, tableSection)
+      return h('section', { className: 'dsh-tg-root', style: wrapStyle, 'data-dsh-token-governor-bi': '1' }, styleEl, header, kpiGrid, healthStrip, trendCard, breakdown, tableSection)
     }
 
     function NavIcon({ size, active }) {

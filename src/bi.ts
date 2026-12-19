@@ -234,7 +234,7 @@ async function loadDiskScanCache(cachePath: string): Promise<void> {
       v?: unknown
       entries?: unknown
     }
-    if (raw?.v !== 1 || raw.entries === null || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return
+    if (raw?.v !== 2 || raw.entries === null || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return
     for (const [k, v] of Object.entries(raw.entries as Record<string, unknown>)) {
       if (FORBIDDEN_CACHE_KEYS.has(k) || scanSummaryCache.has(k)) continue
       const validated = validateCachedSummary(v)
@@ -259,7 +259,7 @@ async function saveDiskScanCache(cachePath: string): Promise<void> {
     for (const [k, v] of scanSummaryCache.entries()) {
       if (!FORBIDDEN_CACHE_KEYS.has(k)) entries[k] = v
     }
-    await writeFile(tmpPath, JSON.stringify({ v: 1, entries }), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    await writeFile(tmpPath, JSON.stringify({ v: 2, entries }), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
     await rename(tmpPath, cachePath)
   } catch {
     await unlink(tmpPath).catch(() => undefined)
@@ -281,9 +281,13 @@ export function estimateCostUsd(
   )
 }
 
-function formatUtcDate(ms: number): string {
+function formatLocalDate(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '1970-01-01'
-  return new Date(ms).toISOString().slice(0, 10)
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 function percentile(sortedAsc: readonly number[], p: number): number {
@@ -608,10 +612,13 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
     const calls = Math.max(log?.calls ?? 0, led?.steps ?? 0)
     if (calls === 0) continue
 
-    const timestampMs =
-      (log?.timestampMs && log.timestampMs > 0 ? log.timestampMs : 0) ||
-      (led?.startedAt && led.startedAt > 0 ? led.startedAt : 0) ||
-      (led?.updatedAt && led.updatedAt > 0 ? led.updatedAt : 0)
+    // Use the latest real activity timestamp across session events and ledger snapshots
+    // so resumed sessions reflect when work actually ran rather than an old creation header.
+    const timestampMs = Math.max(
+      log?.timestampMs && log.timestampMs > 0 ? log.timestampMs : 0,
+      led?.updatedAt && led.updatedAt > 0 ? led.updatedAt : 0,
+      led?.startedAt && led.startedAt > 0 ? led.startedAt : 0,
+    )
     const governed = led !== undefined || (sinceMs !== null && timestampMs >= sinceMs)
     const preferLog = log !== undefined && log.calls >= (led?.steps ?? 0)
     const inputTokens = preferLog ? log.inputTokens : (led?.inputTokens ?? 0)
@@ -626,7 +633,7 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
 
     rows.push({
       sessionId: id,
-      date: formatUtcDate(timestampMs),
+      date: formatLocalDate(timestampMs),
       timestampMs,
       workspace: log?.workspace ?? '',
       isSubagent: Boolean(log?.isSubagent || led?.isSubagent),
@@ -1209,7 +1216,7 @@ const I18N = {
     pgFirst: '首页', pgPrev: '上一页', pgNext: '下一页', pgLast: '末页',
     empty: '暂无匹配的会话记录。',
     perPage: (n) => '每页 ' + n + ' 条',
-    heroSub: (r) => '生成于 ' + r.generatedAt + ' · 扫描 ' + fmt(r.scannedFiles) + ' 份日志（' + fmt(r.overall.sessions) + ' 个活跃会话，' + fmt(r.overall.calls) + ' 次调用）· 账本 ' + fmt(r.ledgerSessions) + ' 会话',
+    heroSub: (r) => '生成于 ' + fmtLocalTime(r.generatedAt) + ' · 扫描 ' + fmt(r.scannedFiles) + ' 份日志（' + fmt(r.overall.sessions) + ' 个活跃会话，' + fmt(r.overall.calls) + ' 次调用）· 账本 ' + fmt(r.ledgerSessions) + ' 会话',
     pricingNote: (p) => '参考单价：未命中 $' + p.uncachedInputPerM + '/M · 缓存命中 $' + p.cacheReadPerM + '/M · 输出 $' + p.outputPerM + '/M（1 USD = ¥' + p.usdToCnyRate + '）。',
     pageInfo: (p, ps, tot, a, b) => '第 ' + p + ' / ' + ps + ' 页 · 共 ' + tot + ' 条（展示 ' + a + '–' + b + '）',
     rowCount: (n) => '匹配 ' + n + ' 条会话',
@@ -1238,7 +1245,7 @@ const I18N = {
     pgFirst: 'First', pgPrev: 'Prev', pgNext: 'Next', pgLast: 'Last',
     empty: 'No matching sessions.',
     perPage: (n) => n + ' / page',
-    heroSub: (r) => 'Generated ' + r.generatedAt + ' · Scanned ' + fmt(r.scannedFiles) + ' session logs (' + fmt(r.overall.sessions) + ' active, ' + fmt(r.overall.calls) + ' LLM calls) · Ledger sessions: ' + fmt(r.ledgerSessions),
+    heroSub: (r) => 'Generated ' + fmtLocalTime(r.generatedAt) + ' · Scanned ' + fmt(r.scannedFiles) + ' session logs (' + fmt(r.overall.sessions) + ' active, ' + fmt(r.overall.calls) + ' LLM calls) · Ledger sessions: ' + fmt(r.ledgerSessions),
     pricingNote: (p) => 'Reference pricing: $' + p.uncachedInputPerM + '/M uncached in · $' + p.cacheReadPerM + '/M cache read · $' + p.outputPerM + '/M out (1 USD = ¥' + p.usdToCnyRate + ').',
     pageInfo: (p, ps, tot, a, b) => 'Page ' + p + ' of ' + ps + ' · ' + tot + ' sessions (showing ' + a + '–' + b + ')',
     rowCount: (n) => n + ' session(s) matched',
@@ -1275,6 +1282,12 @@ const btnNext = document.getElementById('pg-next');
 const btnLast = document.getElementById('pg-last');
 psEl.value = String(pageSize);
 function fmt(n){ return Number(n||0).toLocaleString('en-US'); }
+function fmtLocalTime(isoOrMs){
+  const d = new Date(isoOrMs);
+  if (!Number.isFinite(d.getTime()) || d.getTime() <= 0) return String(isoOrMs || '—');
+  const p = (v) => String(v).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
 function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function applyLang(){
   const d = I18N[lang] || I18N.en;
@@ -1331,7 +1344,7 @@ function renderTable(){
     return;
   }
   tbody.innerHTML = slice.map(r => '<tr>'
-    + '<td>' + esc(r.date) + '</td>'
+    + '<td title="' + esc(fmtLocalTime(r.timestampMs)) + '">' + esc(r.timestampMs > 0 ? fmtLocalTime(r.timestampMs) : r.date) + '</td>'
     + '<td title="' + esc(r.sessionId + (r.workspace ? ' (' + r.workspace + ')' : '')) + '">' + esc(r.sessionId.slice(0, 28)) + (r.sessionId.length > 28 ? '…' : '') + '</td>'
     + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + esc(r.governed ? d.badgeGov : d.badgeBase) + '</span></td>'
     + '<td>' + esc(r.isSubagent ? d.badgeSub : d.badgeRoot) + '</td>'

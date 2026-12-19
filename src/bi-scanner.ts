@@ -120,7 +120,7 @@ export function ingestJsonlLine(acc: LineAccumulator, line: string): void {
     const u = ev.data?.usage
     if (u === undefined || u === null || typeof u !== 'object') return
 
-    if (acc.timestampMs === 0 && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
+    if (typeof ev.time === 'number' && Number.isFinite(ev.time) && ev.time > acc.timestampMs) {
       acc.timestampMs = ev.time
     }
 
