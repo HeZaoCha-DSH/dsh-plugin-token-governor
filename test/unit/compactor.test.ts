@@ -1,0 +1,292 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { Config } from '../../src/config.js'
+import {
+  effectiveBudgets,
+  governPreStepCompaction,
+  isSubagentSession,
+  selectBalancedPrefixSpan,
+} from '../../src/compactor.js'
+import { TelemetryLedger } from '../../src/telemetry.js'
+
+function seq(n: number): SessionSeq {
+  return n as SessionSeq
+}
+
+function makeFakeSession(
+  events: SessionEvent[],
+  systemSeqs: number[] = [0],
+  header: { origin?: string; delegationDepth?: number } = {},
+  surfaceNodes?: SessionSeq[],
+): Session {
+  const nodes = surfaceNodes ?? events.map((e) => e.seq)
+  return {
+    id: 'session-test' as Session['id'],
+    seq: events.length as Session['seq'],
+    header: header as Session['header'],
+    surface: {
+      nodes,
+      systemNodes: systemSeqs.map((s) => ({ seq: seq(s), isEmpty: false })),
+      replaceGeneration: 0,
+      contentGeneration: 0,
+    },
+    readEvents: vi.fn().mockResolvedValue(events),
+  } as unknown as Session
+}
+
+function ev(s: number, type: string, toolCalls = 0, isReplace = false): SessionEvent {
+  const surfaceOp = isReplace ? { op: 'replace', start: seq(1), end: seq(1) } : 'append'
+  if (type === 'assistant/message') {
+    const content = Array.from({ length: toolCalls }, (_, idx) => ({ type: 'tool-call', id: `tc-${idx}` }))
+    return { seq: seq(s), time: 1, type, surfaceOp, data: { message: { content } } } as unknown as SessionEvent
+  }
+  return { seq: seq(s), time: 1, type, surfaceOp, data: {} } as unknown as SessionEvent
+}
+
+describe('Discrete watermark compactor & balanced span selection', () => {
+  it('distinguishes root and subagent sessions', () => {
+    const cfg = Config({})
+    const root = makeFakeSession([], [0], { delegationDepth: 0 })
+    const sub1 = makeFakeSession([], [0], { origin: 'subagent' })
+    const sub2 = makeFakeSession([], [0], { delegationDepth: 2 })
+
+    expect(isSubagentSession(root)).toBe(false)
+    expect(isSubagentSession(sub1)).toBe(true)
+    expect(isSubagentSession(sub2)).toBe(true)
+    expect(effectiveBudgets(root, cfg).ceiling).toBe(180_000)
+    expect(effectiveBudgets(sub1, cfg).ceiling).toBe(110_000)
+  })
+
+  it('protects leading system node 0, never cuts open tool-call pairs, and spans across mid-surface system deltas', async () => {
+    const events = [
+      ev(0, 'system/message'),
+      ev(1, 'user/message'),
+      ev(2, 'system/message'), // mid-surface system delta (e.g. Plan Mode toggle) MUST NOT wedge compaction!
+      ev(3, 'assistant/message', 2), // opens 2 tool calls
+      ev(4, 'tool/result'), // still 1 open
+      ev(5, 'tool/result'), // balanced here!
+      ev(6, 'assistant/message', 1),
+      ev(7, 'tool/result'), // retained tail
+    ]
+    const session = makeFakeSession(events, [0, 2])
+    const nodes = [
+      { seq: seq(0), tokens: 20_000 },
+      { seq: seq(1), tokens: 10_000 },
+      { seq: seq(2), tokens: 2_000 },
+      { seq: seq(3), tokens: 20_000 },
+      { seq: seq(4), tokens: 40_000 },
+      { seq: seq(5), tokens: 40_000 },
+      { seq: seq(6), tokens: 15_000 },
+      { seq: seq(7), tokens: 25_000 },
+    ]
+
+    // Retaining 45K keeps seq 7 + 6 + 5 (80K); cutting after seq 4 is unbalanced, so snaps back to seq 2 (spanning mid-surface system delta!)
+    const span = await selectBalancedPrefixSpan(session, nodes, 45_000)
+    expect(span).toEqual({ startSeq: seq(1), endSeq: seq(2) })
+
+    // Retaining 35K keeps seq 7 + 6 (40K); spans cleanly across mid-surface system node 2 through seq 5!
+    const span2 = await selectBalancedPrefixSpan(session, nodes, 35_000)
+    expect(span2).toEqual({ startSeq: seq(1), endSeq: seq(5) })
+  })
+
+  it('prevents <4,096-token or single-checkpoint summarization thrash and detects stale surface nodes', async () => {
+    // 1. Span < 4,096 tokens -> returns null instead of burning an LLM summary request
+    const tinyEvents = [ev(0, 'system/message'), ev(1, 'user/message'), ev(2, 'user/message')]
+    const tinySess = makeFakeSession(tinyEvents, [0])
+    expect(
+      await selectBalancedPrefixSpan(
+        tinySess,
+        [
+          { seq: seq(0), tokens: 20_000 },
+          { seq: seq(1), tokens: 2_500 },
+          { seq: seq(2), tokens: 165_000 },
+        ],
+        48_000,
+      ),
+    ).toBeNull()
+
+    // 2. Single already-compacted replacement checkpoint node (even >= 4,096 tokens) -> returns null!
+    const checkpointEvents = [
+      ev(0, 'system/message'),
+      ev(10, 'user/message', 0, true), // replacement checkpoint at non-zero sparse seq (exercises binary search both directions!)
+      ev(20, 'user/message'),
+      ev(30, 'user/message'),
+    ]
+    const checkpointSess = makeFakeSession(checkpointEvents, [0], {}, [seq(0), seq(10), seq(30)])
+    expect(
+      await selectBalancedPrefixSpan(
+        checkpointSess,
+        [
+          { seq: seq(0), tokens: 15_000 },
+          { seq: seq(10), tokens: 8_000 },
+          { seq: seq(30), tokens: 165_000 },
+        ],
+        48_000,
+      ),
+    ).toBeNull()
+
+    // Missing event in log -> returns null
+    const missingSess = makeFakeSession(checkpointEvents, [0], {}, [seq(0), seq(15), seq(30)])
+    expect(
+      await selectBalancedPrefixSpan(
+        missingSess,
+        [
+          { seq: seq(0), tokens: 15_000 },
+          { seq: seq(15), tokens: 15_000 },
+          { seq: seq(30), tokens: 15_000 },
+        ],
+        5_000,
+      ),
+    ).toBeNull()
+
+    // 3. Stale surface.nodes mismatch after readEvents() -> returns null safely
+    const staleSess = makeFakeSession(tinyEvents, [0], {}, [seq(0), seq(2)])
+    expect(
+      await selectBalancedPrefixSpan(
+        staleSess,
+        [
+          { seq: seq(0), tokens: 10_000 },
+          { seq: seq(1), tokens: 10_000 },
+          { seq: seq(2), tokens: 10_000 },
+        ],
+        5_000,
+      ),
+    ).toBeNull()
+
+    // 4. Orphan tool/result -> returns null
+    const orphanSess = makeFakeSession([ev(0, 'tool/result'), ev(1, 'user/message')], [])
+    expect(
+      await selectBalancedPrefixSpan(
+        orphanSess,
+        [
+          { seq: seq(0), tokens: 8_000 },
+          { seq: seq(1), tokens: 8_000 },
+        ],
+        1_000,
+      ),
+    ).toBeNull()
+  })
+
+  it('supports open-turn forcePrune below ceiling and deduplicates repeated checks on unchanged surface generation', async () => {
+    const cfg = Config({ maxContextTokens: 100_000, retainRecentTokens: 20_000 })
+    const ledger = new TelemetryLedger()
+    const stats = ledger.getOrCreate('session-test')
+    const events = [ev(0, 'system/message'), ev(1, 'user/message'), ev(2, 'user/message')]
+    const session = makeFakeSession(events, [0])
+
+    let currentTotal = 60_000 // below 100K ceiling
+    const tokenMeter = {
+      measure: vi.fn(() => ({
+        totalTokens: currentTotal,
+        nodes: [
+          { seq: seq(0), tokens: 10_000 },
+          { seq: seq(1), tokens: 2_000 }, // < 4096 so span returns null when above ceiling
+          { seq: seq(2), tokens: currentTotal - 12_000 },
+        ],
+      })),
+    }
+    const toolResultPruner = {
+      pruneSession: vi.fn(() => ({ charsRemoved: 14_000 })),
+    }
+    const compaction = { compactRegion: vi.fn() }
+    const checkedGenerations = new WeakMap<Session, string>()
+
+    // 1. forcePrune at 88% of ceiling (88K < 100K ceiling, >= 85K postPruneTarget) MUST ONLY prune and NEVER trigger Stage 2 LLM summary compaction!
+    currentTotal = 88_000
+    const r1 = await governPreStepCompaction(
+      { tokenMeter, toolResultPruner, compaction },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+      { forcePrune: true, checkedGenerations },
+    )
+    expect(r1.prunedChars).toBe(14_000)
+    expect(compaction.compactRegion).not.toHaveBeenCalled()
+
+    // 2. Above ceiling with uncompactable giant tail: checks readEvents() ONCE, then skips on unchanged generation!
+    currentTotal = 140_000
+    await governPreStepCompaction(
+      { tokenMeter, compaction },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+      { checkedGenerations },
+    )
+    expect(session.readEvents).toHaveBeenCalledTimes(1)
+
+    await governPreStepCompaction(
+      { tokenMeter, compaction },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+      { checkedGenerations },
+    )
+    // Unchanged seq + contentGeneration -> readEvents NOT called a second time!
+    expect(session.readEvents).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls through to compactRegion and contains pruner/compactor errors cleanly', async () => {
+    const cfg = Config({ maxContextTokens: 100_000, retainRecentTokens: 20_000 })
+    const ledger = new TelemetryLedger()
+    const stats = ledger.getOrCreate('session-test')
+    const events = [ev(0, 'system/message'), ev(1, 'user/message'), ev(2, 'assistant/message', 0), ev(3, 'user/message')]
+    const session = makeFakeSession(events, [0])
+
+    let currentTotal = 120_000
+    const tokenMeter = {
+      measure: vi.fn(() => ({
+        totalTokens: currentTotal,
+        nodes: [
+          { seq: seq(0), tokens: 20_000 },
+          { seq: seq(1), tokens: 40_000 },
+          { seq: seq(2), tokens: 40_000 },
+          { seq: seq(3), tokens: 20_000 },
+        ],
+      })),
+    }
+    const warn = vi.fn()
+    const toolResultPruner = {
+      pruneSession: vi.fn(() => {
+        throw new Error('pruner glitch')
+      }),
+    }
+    const compaction = {
+      compactRegion: vi.fn(async () => {
+        currentTotal = 45_000
+        return { shadowedTokenCount: 80_000 }
+      }),
+    }
+
+    const res = await governPreStepCompaction(
+      { tokenMeter, toolResultPruner, compaction, warn },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+    )
+
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(compaction.compactRegion).toHaveBeenCalledWith(seq(1), seq(2), expect.anything(), expect.anything())
+    expect(res.compactedTokens).toBe(80_000)
+    expect(stats.proactiveCompactions).toBe(1)
+
+    currentTotal = 130_000
+    compaction.compactRegion.mockRejectedValueOnce(new Error('busy'))
+    await governPreStepCompaction(
+      { tokenMeter, compaction, warn },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+    )
+    expect(warn).toHaveBeenCalledTimes(2)
+  })
+})

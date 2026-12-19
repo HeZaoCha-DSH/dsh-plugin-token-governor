@@ -1,0 +1,87 @@
+import Schema from '@deepseek-ai/schemastery'
+
+export const EFFORT_OVERRIDES = ['inherit', 'off', 'low', 'medium', 'high'] as const
+export type EffortOverride = (typeof EFFORT_OVERRIDES)[number]
+
+export interface Config {
+  /** Master switch for runtime governance hooks. */
+  enabled: boolean
+  /** Root session token ceiling triggering proactive prune + compaction (0 disables). */
+  maxContextTokens: number
+  /** Recent surface token budget preserved when compacting a root session. */
+  retainRecentTokens: number
+  /** Subagent session token ceiling triggering proactive prune + compaction (0 disables). */
+  subagentMaxContextTokens: number
+  /** Recent surface token budget preserved when compacting a subagent session. */
+  subagentRetainRecentTokens: number
+  /** Maximum inline Unicode code points per tool result before slicing/spilling (0 disables). */
+  maxToolResultChars: number
+  /** Leading Unicode code points retained when slicing an oversized tool result. */
+  toolResultHeadChars: number
+  /** Trailing Unicode code points retained when slicing an oversized tool result. */
+  toolResultTailChars: number
+  /** Tool names exempted from post-execute inline slicing. */
+  exemptTools: string[]
+  /** Reasoning effort cap applied when a subagent requests max/xhigh ('inherit' leaves untouched). */
+  subagentReasoningEffort: EffortOverride
+  /** Consecutive steps in one root turn after which 'max' steps down (0 disables). */
+  stepDownAfterSteps: number
+  /** Target reasoning effort after stepDownAfterSteps in a root turn. */
+  stepDownReasoningEffort: EffortOverride
+  /** Per-turn step threshold that appends a one-time tail convergence nudge (0 disables). */
+  warnTurnSteps: number
+  /** Hard per-turn step ceiling that halts runaway loops while preserving queued inbox (0 disables). */
+  maxTurnSteps: number
+  /** Relative drop in cacheReadTokens (0 < r <= 1) counted as a KV cache drop event. */
+  cacheDropRatioThreshold: number
+  /** Minimum prior-step cacheReadTokens required before evaluating cache drops. */
+  cacheDropMinBaselineTokens: number
+  /** Maximum active/recent session telemetry records retained in memory (LRU bound). */
+  maxTrackedSessions: number
+}
+
+export const DEFAULT_EXEMPT_TOOLS = ['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
+
+export const Config: Schema<Partial<Config>, Config> = Schema.object({
+  enabled: Schema.boolean().default(true).description('启用会话上下文水位压缩、大输出落盘与推理分级治理。'),
+  maxContextTokens: Schema.natural().default(180_000).description('主会话触发主动裁剪/压缩的绝对 Token 水位上限（0 为关闭）。'),
+  retainRecentTokens: Schema.natural().default(48_000).description('主会话主动压缩时保留的最近上下文 Token 预算。'),
+  subagentMaxContextTokens: Schema.natural().default(110_000).description('子代理（Subagent）触发主动裁剪/压缩的绝对 Token 水位上限（0 为关闭）。'),
+  subagentRetainRecentTokens: Schema.natural().default(32_000).description('子代理主动压缩时保留的最近上下文 Token 预算。'),
+  maxToolResultChars: Schema.natural().default(20_000).description('单次工具返回允许内联的最大 Unicode 字符数，超出将落盘并截断（0 为关闭）。'),
+  toolResultHeadChars: Schema.natural().default(12_000).description('超大工具返回截断时保留的头部字符数。'),
+  toolResultTailChars: Schema.natural().default(4_000).description('超大工具返回截断时保留的尾部字符数。'),
+  exemptTools: Schema.array(Schema.string()).default([...DEFAULT_EXEMPT_TOOLS]).description('免除单次返回长度截断的工具名称列表。'),
+  subagentReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('medium').description('子代理请求 max/xhigh 推理强度时的降档上限（inherit 为不干预）。'),
+  stepDownAfterSteps: Schema.natural().default(0).description('主会话单轮连续执行超过该步数后自动将 max 推理降档（默认 0 关闭以保持 request/header 前缀缓存稳定）。'),
+  stepDownReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('high').description('主会话单轮长循环触发降档后的目标推理强度。'),
+  warnTurnSteps: Schema.natural().default(40).description('单轮步数达到该值时在历史尾部注入一次轻量收敛提示（0 为关闭）。'),
+  maxTurnSteps: Schema.natural().default(120).description('单轮硬熔断步数上限，防止无限死循环并保留待办队列（0 为关闭）。'),
+  cacheDropRatioThreshold: Schema.number().min(0.05).max(1).default(0.3).description('判定 KV 缓存发生断崖跌落的相对跌幅比例（默认 0.3 即跌落超 30%）。'),
+  cacheDropMinBaselineTokens: Schema.natural().default(16_384).description('判定 KV 缓存跌落所需的上一轮最小已缓存 Token 基线。'),
+  maxTrackedSessions: Schema.natural().min(8).max(4096).default(256).description('内存中最多保留的会话遥测条目数（LRU 硬上限，防长驻内存增长）。'),
+}) as unknown as Schema<Partial<Config>, Config>
+
+/** Fail fast at plugin mount when cross-field budget relationships are contradictory. */
+export function assertValidConfig(config: Config): void {
+  if (config.maxContextTokens > 0 && config.retainRecentTokens >= config.maxContextTokens) {
+    throw new RangeError(
+      `dsh-context-governor: retainRecentTokens (${config.retainRecentTokens}) must be strictly less than maxContextTokens (${config.maxContextTokens})`,
+    )
+  }
+  if (config.subagentMaxContextTokens > 0 && config.subagentRetainRecentTokens >= config.subagentMaxContextTokens) {
+    throw new RangeError(
+      `dsh-context-governor: subagentRetainRecentTokens (${config.subagentRetainRecentTokens}) must be strictly less than subagentMaxContextTokens (${config.subagentMaxContextTokens})`,
+    )
+  }
+  if (config.maxToolResultChars > 0 && config.toolResultHeadChars + config.toolResultTailChars >= config.maxToolResultChars) {
+    throw new RangeError(
+      `dsh-context-governor: toolResultHeadChars (${config.toolResultHeadChars}) + toolResultTailChars (${config.toolResultTailChars}) must be strictly less than maxToolResultChars (${config.maxToolResultChars})`,
+    )
+  }
+  if (config.maxTurnSteps > 0 && config.warnTurnSteps > config.maxTurnSteps) {
+    throw new RangeError(
+      `dsh-context-governor: warnTurnSteps (${config.warnTurnSteps}) cannot exceed maxTurnSteps (${config.maxTurnSteps})`,
+    )
+  }
+}

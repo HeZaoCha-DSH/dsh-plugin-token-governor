@@ -1,0 +1,9 @@
+node_modules/
+lib/
+coverage/
+dist/
+*.tgz
+*.tsbuildinfo
+.DS_Store
+LATEST_CHANGELOG.md
+tag_info.json

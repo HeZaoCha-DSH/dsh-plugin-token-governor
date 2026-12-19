@@ -1,0 +1,761 @@
+import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { AgentModel, modelSelectionProjectionDefinition, type Agent, type ModelSelection, type PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type { CommandDefinition, CommandInvocation } from '@deepseek-ai/dsh-commands'
+import type { LlmCallConfig, MessageId, ReasoningEffortId, ToolCallId, UserMessage } from '@deepseek-ai/dsh-llm'
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
+import { checkSessionLog, SessionId, type Session, type SessionEvent, type SessionHeader, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService, type SessionData, type SessionDataCreateOptions } from '@deepseek-ai/dsh-session-data'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import * as governorPlugin from '../../src/index.js'
+import { resolveCappedEffort } from '../../src/plugin.js'
+
+function createMockHost(services: Record<string, unknown> = {}, registerCommandsService = true) {
+  const ctx = new Context()
+  const registeredCommands = new Map<string, CommandDefinition>()
+  const warnings: string[] = []
+
+  const defaultCommands = {
+    register(def: CommandDefinition) {
+      registeredCommands.set(def.name, def)
+      return () => {
+        registeredCommands.delete(def.name)
+      }
+    },
+  }
+
+  const allServices: Record<string, unknown> = {
+    ...(registerCommandsService ? { commands: defaultCommands } : {}),
+    ...services,
+  }
+
+  ctx.provide('commands')
+  if (registerCommandsService) {
+    ;(ctx as unknown as { commands: unknown }).commands = defaultCommands
+  }
+  ;(ctx as unknown as { get: (k: string) => unknown }).get = (k: string) => {
+    if (k === 'commands') return (ctx as { commands?: unknown }).commands ?? allServices.commands
+    return allServices[k]
+  }
+  ;(ctx as unknown as { logger: (n: string) => { warn(m: string): void } }).logger = () => ({
+    warn: (m: string) => warnings.push(m),
+  })
+
+  return { ctx, registeredCommands, warnings, allServices, defaultCommands }
+}
+
+function userMsg(text = 'go'): UserMessage {
+  return {
+    id: `m-${text}` as MessageId,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' } as unknown as UserMessage['source'],
+  }
+}
+
+function makeAgent(
+  sessionId: string,
+  header: Record<string, unknown> = {},
+  initialSelection: ModelSelection = {
+    provider: 'shugu-cloud',
+    model: 'deepseek-v4.1-flash-1017',
+    reasoningEffort: 'max' as ReasoningEffortId,
+  },
+): Agent & { getSelectedModel: () => ModelSelection; setStatus: (s: 'idle' | 'running') => void } {
+  const events: SessionEvent[] = [
+    { seq: 0 as SessionSeq, time: 1, type: 'system/message', surfaceOp: 'append', data: {} } as unknown as SessionEvent,
+    { seq: 1 as SessionSeq, time: 2, type: 'user/message', surfaceOp: 'append', data: {} } as unknown as SessionEvent,
+    { seq: 2 as SessionSeq, time: 3, type: 'assistant/message', surfaceOp: 'append', data: { message: { content: [] } } } as unknown as SessionEvent,
+    { seq: 3 as SessionSeq, time: 4, type: 'user/message', surfaceOp: 'append', data: {} } as unknown as SessionEvent,
+  ]
+  const session = {
+    id: sessionId as Session['id'],
+    seq: events.length as Session['seq'],
+    header: header as unknown as Session['header'],
+    surface: {
+      nodes: events.map((e) => e.seq),
+      systemNodes: [{ seq: 0 as SessionSeq, isEmpty: false }],
+      replaceGeneration: 0,
+      contentGeneration: 0,
+    },
+    readEvents: vi.fn().mockResolvedValue(events),
+  } as unknown as Session
+
+  let currentSelection: ModelSelection = { ...initialSelection }
+  let status: 'idle' | 'running' = 'idle'
+
+  return {
+    id: session.id,
+    get status() {
+      return status
+    },
+    setStatus(next: 'idle' | 'running') {
+      status = next
+    },
+    getSelectedModel() {
+      return currentSelection
+    },
+    options: { provider: initialSelection.provider, model: initialSelection.model },
+    model: {
+      current: () => ({ ...currentSelection }),
+      select: vi.fn((sel: Readonly<ModelSelection>) => {
+        currentSelection = { ...sel }
+      }),
+    },
+    session,
+    cancel: vi.fn(),
+  } as unknown as Agent & { getSelectedModel: () => ModelSelection; setStatus: (s: 'idle' | 'running') => void }
+}
+
+describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection, and HMR lifecycle', () => {
+  it('guards resolveCappedEffort against Object.prototype keys and clamps to supported model efforts', () => {
+    expect(resolveCappedEffort('__proto__', 'medium')).toBeUndefined()
+    expect(resolveCappedEffort('constructor', 'medium')).toBeUndefined()
+    expect(resolveCappedEffort('toString', 'low')).toBeUndefined()
+
+    // Model only supports ['off', 'low', 'high'] -> target 'medium' clamps safely to 'low'!
+    const clamped = resolveCappedEffort('high', 'medium', [
+      { id: 'off' as ReasoningEffortId },
+      { id: 'low' as ReasoningEffortId },
+      { id: 'high' as ReasoningEffortId },
+    ])
+    expect(clamped).toBe('low')
+
+    // Model only supports ['high'] -> target 'medium' returns undefined rather than throwing UNSUPPORTED_REASONING_EFFORT
+    expect(resolveCappedEffort('high', 'medium', [{ id: 'high' as ReasoningEffortId }])).toBeUndefined()
+  })
+
+  it('intercepts tools/post-execute while skipping read, inner PTC calls, { value: undefined }, and slicer errors', async () => {
+    const saveText = vi.fn().mockResolvedValue({
+      locator: '/tmp/spilled.txt',
+      bytes: 1234,
+      retrievalHint: 'read /tmp/spilled.txt',
+    })
+    const { ctx, warnings } = createMockHost({ spillStore: { saveText } })
+    const fork = ctx.plugin(governorPlugin, {
+      maxToolResultChars: 200,
+      toolResultHeadChars: 50,
+      toolResultTailChars: 30,
+    })
+    await Promise.resolve()
+
+    const agent = makeAgent('sess-post')
+    const bigResult: ToolExecutionResult = {
+      isError: false,
+      value: 'ok',
+      content: [{ type: 'text', text: 'X'.repeat(500) }],
+    }
+    const baseExec = {
+      name: 'run_code',
+      callId: 'c1' as ToolCallId,
+      agent,
+      signal: new AbortController().signal,
+    } as unknown as ToolExecution
+
+    // 1. Top-level run_code -> sliced & spilled while preserving additionalContexts
+    const extraCtx = [userMsg('extra')]
+    const d1 = await ctx.waterfall('tools/post-execute', baseExec, bigResult, async (): Promise<PostToolDecision> => ({
+      kind: 'accept',
+      additionalContexts: extraCtx,
+    }))
+    if (d1.kind === 'accept') {
+      expect(d1.additionalContexts).toEqual(extraCtx)
+      expect(d1.content?.[0]?.type).toBe('text')
+      if (d1.content?.[0]?.type === 'text') expect(d1.content[0].text).toContain('/tmp/spilled.txt')
+    }
+
+    // 2. Default 'read' tool -> exempted so file windows & spill reads are never mutilated!
+    const dRead = await ctx.waterfall(
+      'tools/post-execute',
+      { ...baseExec, name: 'read' } as unknown as ToolExecution,
+      bigResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    if (dRead.kind === 'accept') expect(dRead.content).toBeUndefined()
+
+    // 3. Nested PTC inner tool call (exec.parent !== undefined) -> skipped so 20 inner calls never thrash disk!
+    const dPtc = await ctx.waterfall(
+      'tools/post-execute',
+      { ...baseExec, parent: baseExec } as unknown as ToolExecution,
+      bigResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    if (dPtc.kind === 'accept') expect(dPtc.content).toBeUndefined()
+
+    // 4. { kind: 'accept', value: undefined } -> Object.hasOwn detects 'value' so pipeline never throws TypeError!
+    const dValUndef = await ctx.waterfall(
+      'tools/post-execute',
+      baseExec,
+      bigResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept', value: undefined }),
+    )
+    expect(Object.hasOwn(dValUndef, 'content')).toBe(false)
+
+    // 5. Unexpected throwing block getter -> caught cleanly, returning original decision instead of failing tool call!
+    const poisonedContent = [
+      {
+        type: 'text',
+        get text(): string {
+          throw new Error('corrupt block')
+        },
+      },
+    ] as unknown as ToolExecutionResult['content']
+    const dErr = await ctx.waterfall(
+      'tools/post-execute',
+      baseExec,
+      { isError: false, value: 'ok', content: poisonedContent },
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(dErr).toEqual({ kind: 'accept' })
+    expect(warnings.some((w) => w.includes('sliceToolResultContent failed'))).toBe(true)
+
+    await fork.dispose()
+  })
+
+  it('skips empty wakes, preserves warnedTurns across LRU eviction & reset, and halts runaway turns', async () => {
+    let tokens = 190_000
+    const tokenMeter = {
+      measure: vi.fn((session: Session) => ({
+        totalTokens: tokens,
+        nodes: session.surface.nodes.map((s) => ({ seq: s, tokens: tokens / 4 })),
+      })),
+    }
+    const compaction = {
+      compactRegion: vi.fn(async () => {
+        tokens = 50_000
+        return { shadowedTokenCount: 140_000 }
+      }),
+    }
+    const { ctx, registeredCommands, warnings } = createMockHost({ tokenMeter, compaction })
+    ctx.plugin(governorPlugin, {
+      maxContextTokens: 180_000,
+      retainRecentTokens: 48_000,
+      warnTurnSteps: 5,
+      maxTurnSteps: 8,
+      maxTrackedSessions: 8,
+    })
+    await Promise.resolve()
+
+    const agent = makeAgent('sess-pre')
+    const signal = new AbortController().signal
+    const modelSelection = { provider: 'shugu-cloud', model: 'deepseek-v4.1-flash-1017' }
+
+    // 1. Empty initial wake (step 1, decision.messages=[]) -> skipped completely without running compaction!
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [] as UserMessage[], turn: 1, step: 1, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    expect(compaction.compactRegion).not.toHaveBeenCalled()
+
+    // 2. Emptied continuation round at step === warnTurnSteps (payload.messages=[msg], decision.messages=[]) -> NOT resurrected!
+    const emptied = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [userMsg('filtered')], turn: 1, step: 5, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    if (emptied.kind === 'enter') expect(emptied.messages).toHaveLength(0)
+    expect(compaction.compactRegion).not.toHaveBeenCalled()
+
+    // 3. Real tool-continuation step 5 (payload.messages=[], decision.messages=[]) -> runs compaction + injects 1 notice
+    const s5 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [] as UserMessage[], turn: 1, step: 5, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    expect(compaction.compactRegion).toHaveBeenCalledTimes(1)
+    if (s5.kind === 'enter') expect(s5.messages).toHaveLength(1)
+
+    // 4. Churn 20 other sessions to evict 'sess-pre' from 8-entry LRU AND run /token-guard reset:
+    for (let i = 0; i < 20; i += 1) {
+      const other = makeAgent(`churn-${i}`)
+      ctx.emit('session/event', other.session, { seq: 0 as SessionSeq, time: 1, type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+    }
+    const cmd = registeredCommands.get('token-guard')!
+    await cmd.handler({
+      commandId: 'cmd-rst' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'reset',
+      attachments: [],
+      signal,
+    })
+
+    // Step 6 in same turn 1 MUST still remember warnedTurns via WeakMap<Session, number> -> 0 duplicate notices!
+    const s6 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [] as UserMessage[], turn: 1, step: 6, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    if (s6.kind === 'enter') expect(s6.messages).toHaveLength(0)
+
+    // Step 9 (> maxTurnSteps=8) -> circuit breaker cancels with keepInbox: true
+    const s9 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [] as UserMessage[], turn: 1, step: 9, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    expect(s9.kind).toBe('reject')
+    expect(agent.cancel).toHaveBeenCalledWith(expect.objectContaining({ kind: 'hook' }), { keepInbox: true })
+    expect(warnings.some((w) => w.includes('halted runaway turn'))).toBe(true)
+  })
+
+  it('caps reasoningEffort via AgentModel.select() without touching deprecated agent/request, restores on turn/end, and defers /token-guard prune to open turn', async () => {
+    const pruneSession = vi.fn(() => ({ charsRemoved: 12_345 }))
+    const compactNow = vi.fn<() => Promise<{ shadowedTokenCount: number } | null>>(async () => ({
+      shadowedTokenCount: 54_321,
+    }))
+    const llm = {
+      resolveModelInfo: vi.fn(async (_provider: string, model: string) => {
+        if (model === 'non-reasoning-chat') return {}
+        return {
+          reasoning: {
+            efforts: [
+              { id: 'low' as ReasoningEffortId },
+              { id: 'medium' as ReasoningEffortId },
+              { id: 'high' as ReasoningEffortId },
+              { id: 'max' as ReasoningEffortId },
+            ],
+            defaultEffort: 'max' as ReasoningEffortId,
+          },
+        }
+      }),
+    }
+    const tokenMeter = {
+      measure: vi.fn(() => ({ totalTokens: 64_000, nodes: [] })),
+    }
+    // Start WITHOUT commands service to prove ctx.inject(['commands']) deferred loading works!
+    const { ctx, registeredCommands, defaultCommands } = createMockHost(
+      {
+        llm,
+        tokenMeter,
+        toolResultPruner: { pruneSession },
+        compaction: { compactRegion: vi.fn(), compactNow },
+      },
+      false,
+    )
+    const scope = ctx.plugin(governorPlugin, {
+      subagentReasoningEffort: 'medium',
+      stepDownAfterSteps: 3,
+      stepDownReasoningEffort: 'high',
+    })
+    await Promise.resolve()
+    expect(registeredCommands.has('token-guard')).toBe(false)
+
+    // Now mount commands service dynamically (simulating late load / HMR)
+    ;(ctx as unknown as { commands: unknown }).commands = defaultCommands
+    await Promise.resolve()
+    expect(registeredCommands.has('token-guard')).toBe(true)
+
+    const signal = new AbortController().signal
+
+    // 1. Subagent with omitted reasoningEffort whose adapter defaultEffort is 'max' -> capped to 'medium' on agent/created!
+    const subAgent = makeAgent(
+      'sess-sub',
+      { origin: 'subagent', delegationDepth: 1 },
+      { provider: 'shugu-cloud', model: 'deepseek-v4.1-flash-1017' }, // reasoningEffort omitted -> uses defaultEffort 'max'
+    )
+    await ctx.serial('agent/created', { agent: subAgent, source: 'startup', signal })
+    expect(subAgent.getSelectedModel().reasoningEffort).toBe('medium')
+
+    // 2. Subagent on non-reasoning model -> untouched!
+    const chatSub = makeAgent(
+      'sess-chat-sub',
+      { origin: 'subagent', delegationDepth: 1 },
+      { provider: 'shugu-cloud', model: 'non-reasoning-chat' },
+    )
+    await ctx.serial('agent/created', { agent: chatSub, source: 'startup', signal })
+    expect(chatSub.getSelectedModel().reasoningEffort).toBeUndefined()
+
+    // 3. Enforce ReactLoopAgent's DSH 0.3 rule: agent/request MUST NOT mutate fixed reasoningEffort!
+    const fixedBeforeReq: LlmCallConfig = {
+      provider: 'shugu-cloud',
+      model: 'deepseek-v4.1-flash-1017',
+      reasoningEffort: 'max' as ReasoningEffortId,
+    }
+    const afterReq = await ctx.waterfall('agent/request', { agent: subAgent, turn: 1, step: 1, signal }, async () => fixedBeforeReq)
+    expect(afterReq.reasoningEffort).toBe('max')
+
+    // 4. Root session step-down at step === 3 via AgentModel.select(), then restored to 'max' on turn/end!
+    const rootAgent = makeAgent('sess-root', { delegationDepth: 0 })
+    await ctx.serial('agent/created', { agent: rootAgent, source: 'startup', signal })
+    expect(rootAgent.getSelectedModel().reasoningEffort).toBe('max')
+
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: rootAgent, messages: [] as UserMessage[], turn: 1, step: 3, signal, modelSelection: rootAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    expect(rootAgent.getSelectedModel().reasoningEffort).toBe('high')
+
+    ctx.emit('session/event', rootAgent.session, {
+      seq: 5 as SessionSeq,
+      time: 1,
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'completed' } },
+    } as unknown as SessionEvent)
+    await Promise.resolve()
+    expect(rootAgent.getSelectedModel().reasoningEffort).toBe('max')
+
+    // 5. /token-guard prune MUST NOT call pruneSession outside an open turn; it arms it for the next agent/pre-step!
+    const cmd = registeredCommands.get('token-guard')!
+    const invoke = (rawInput: string) =>
+      cmd.handler({
+        commandId: 'cmd-1' as CommandInvocation['commandId'],
+        agent: rootAgent,
+        rawInput,
+        attachments: [],
+        signal,
+      })
+
+    const pr = await invoke('prune')
+    expect(pr.kind).toBe('success')
+    expect(pruneSession).not.toHaveBeenCalled() // no out-of-turn V4 log corruption!
+
+    // Next open-turn pre-step executes the armed prune even at 64K (< 180K ceiling)!
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: rootAgent, messages: [userMsg('hi')], turn: 2, step: 1, signal, modelSelection: rootAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('hi')] }),
+    )
+    expect(pruneSession).toHaveBeenCalledTimes(1)
+
+    // 6. /token-guard compact rejects while agent is running, succeeds when idle
+    rootAgent.setStatus('running')
+    const busyCompact = await invoke('compact')
+    expect(busyCompact.kind).toBe('error')
+
+    rootAgent.setStatus('idle')
+    const idleCompact = await invoke('compact')
+    expect(idleCompact).toEqual({ kind: 'success', text: expect.stringContaining('54,321') })
+
+    await scope.dispose()
+    expect(registeredCommands.has('token-guard')).toBe(false)
+  })
+
+  it('respects @deepseek-ai/dsh-scope isolation when mounted in an agent scope while observing descendants at root', async () => {
+    const { ctx, registeredCommands } = createMockHost({})
+    const keyA = { agent: 'A' }
+    const keyB = { agent: 'B' }
+    const scopeA = createScope(ctx, keyA)
+    const scopeB = createScope(ctx, keyB)
+
+    // Mount governor ONLY inside scopeA!
+    const govFiber = scopeA.ctx.plugin(governorPlugin, {})
+    await govFiber.inertia
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    const agentA = makeAgent('only-A')
+    const agentB = makeAgent('sibling-B')
+
+    // Dispatch session/event for B through B's scope carrier -> scopeA's governor MUST NOT record B!
+    ;(ctx.emit as (...args: unknown[]) => void)(
+      scopeTarget(agentB.session, keyB),
+      'session/event',
+      agentB.session,
+      {
+        seq: 1 as SessionSeq,
+        time: 1,
+        type: 'assistant/message',
+        data: { turn: 1, usage: { inputTokens: 9999, outputTokens: 111 } },
+      } as unknown as SessionEvent,
+    )
+
+    // Dispatch session/event for A through A's scope carrier -> scopeA's governor DOES record A!
+    ;(ctx.emit as (...args: unknown[]) => void)(
+      scopeTarget(agentA.session, keyA),
+      'session/event',
+      agentA.session,
+      {
+        seq: 1 as SessionSeq,
+        time: 1,
+        type: 'assistant/message',
+        data: { turn: 1, usage: { inputTokens: 1234, outputTokens: 56 } },
+      } as unknown as SessionEvent,
+    )
+
+    const cmd = registeredCommands.get('token-guard')!
+    const signal = new AbortController().signal
+    const statusB = await cmd.handler({
+      commandId: 'c-b' as CommandInvocation['commandId'],
+      agent: agentB,
+      rawInput: 'status',
+      attachments: [],
+      signal,
+    })
+    const statusA = await cmd.handler({
+      commandId: 'c-a' as CommandInvocation['commandId'],
+      agent: agentA,
+      rawInput: 'status',
+      attachments: [],
+    } as unknown as CommandInvocation)
+
+    if (statusB.kind === 'success') expect(statusB.text).toContain('0 steps')
+    if (statusA.kind === 'success') expect(statusA.text).toContain('1 steps')
+
+    await scopeA.dispose()
+    await scopeB.dispose()
+  })
+
+  it('handles missing optional services, session/event cache-drop warnings, disposal events, and contained errors', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { ctx, registeredCommands, allServices } = createMockHost({
+      llm: {
+        resolveModelInfo: async () => {
+          throw new Error('llm discovery offline')
+        },
+      },
+      compaction: {
+        compactRegion: vi.fn(),
+        compactNow: vi
+          .fn<() => Promise<{ shadowedTokenCount: number } | null>>()
+          .mockResolvedValueOnce(null)
+          .mockRejectedValueOnce(new Error('compactNow exploded')),
+      },
+    })
+    ;(ctx as unknown as { logger: () => never }).logger = () => {
+      throw new Error('broken logger')
+    }
+
+    const fork = ctx.plugin(governorPlugin, {
+      maxTurnSteps: 2,
+      warnTurnSteps: 0,
+      stepDownAfterSteps: 1,
+      stepDownReasoningEffort: 'high',
+    })
+    await fork.inertia
+
+    const agent = makeAgent('sess-bare', { delegationDepth: 0 }, { provider: 'shugu-cloud', model: 'm1', reasoningEffort: 'max' as ReasoningEffortId })
+    ;(agent.cancel as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      throw new Error('cancel rejected')
+    })
+    const signal = new AbortController().signal
+    const modelSelection = agent.getSelectedModel()
+
+    // Step 1: resolveModelInfo throws -> falls back gracefully to direct rank comparison and steps down max -> high!
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [userMsg('1')], turn: 1, step: 1, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('1')] }),
+    )
+    expect(agent.getSelectedModel().reasoningEffort).toBe('high')
+
+    // Step 3 (> maxTurnSteps=2) with broken logger & throwing cancel -> falls back to console.warn and rejects!
+    const res = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [] as UserMessage[], turn: 1, step: 3, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+    )
+    expect(res).toEqual({ kind: 'reject' })
+    expect(warnSpy).toHaveBeenCalled()
+
+    // Exercise session/event branches: turn/start, system/message rewrite + KV cache drop, compaction/prune, compaction/end (error & ok), disposal
+    ctx.emit('session/event', agent.session, { seq: 0 as SessionSeq, time: 1, type: 'turn/start', data: { turn: 1 } } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, { seq: 1 as SessionSeq, time: 1, type: 'system/message', surfaceOp: 'append', data: {} } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, {
+      seq: 2 as SessionSeq,
+      time: 1,
+      type: 'assistant/message',
+      data: { turn: 1, usage: { inputTokens: 2000, cacheReadTokens: 40_000, outputTokens: 100 } },
+    } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, {
+      seq: 3 as SessionSeq,
+      time: 1,
+      type: 'system/message',
+      surfaceOp: 'append',
+      data: { message: { source: { reset: true } } },
+    } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, {
+      seq: 4 as SessionSeq,
+      time: 1,
+      type: 'assistant/message',
+      data: { turn: 1, usage: { inputTokens: 40_000, cacheReadTokens: 1000, outputTokens: 100 } },
+    } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, { seq: 5 as SessionSeq, time: 1, type: 'compaction/prune', data: {} } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, { seq: 6 as SessionSeq, time: 1, type: 'compaction/end', data: { error: 'aborted' } } as unknown as SessionEvent)
+    ctx.emit('session/event', agent.session, { seq: 7 as SessionSeq, time: 1, type: 'compaction/end', data: {} } as unknown as SessionEvent)
+
+    const cmd = registeredCommands.get('token-guard')!
+    const pErr = await cmd.handler({
+      commandId: 'c1' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'prune',
+      attachments: [],
+      signal,
+    })
+    expect(pErr.kind).toBe('error')
+
+    const cNull = await cmd.handler({
+      commandId: 'c-null' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'compact',
+      attachments: [],
+      signal,
+    })
+    expect(cNull).toEqual({ kind: 'success', text: expect.stringContaining('No compactable') })
+
+    const cErr = await cmd.handler({
+      commandId: 'c2' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'compact',
+      attachments: [],
+      signal,
+    })
+    expect(cErr).toEqual({ kind: 'error', text: expect.stringContaining('compactNow exploded') })
+
+    delete allServices.compaction
+    const cMissing = await cmd.handler({
+      commandId: 'c-miss' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'compact',
+      attachments: [],
+      signal,
+    })
+    expect(cMissing.kind).toBe('error')
+
+    const badVerb = await cmd.handler({
+      commandId: 'c3' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'unknown-verb',
+      attachments: [],
+      signal,
+    })
+    expect(badVerb.kind).toBe('error')
+
+    ctx.emit('agent/disposed', { agent })
+    ctx.emit('session/disposed', agent.session)
+
+    await fork.dispose()
+    expect(registeredCommands.has('token-guard')).toBe(false)
+
+    // Verify enabled: false short-circuits all lifecycle hooks cleanly and rejects /token-guard prune
+    const offFork = ctx.plugin(governorPlugin, { enabled: false })
+    await offFork.inertia
+    const offCmd = registeredCommands.get('token-guard')!
+    const offPrune = await offCmd.handler({
+      commandId: 'c-off-p' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'prune',
+      attachments: [],
+      signal,
+    })
+    expect(offPrune).toEqual({ kind: 'error', text: expect.stringContaining('disabled') })
+    await ctx.serial('agent/created', { agent, source: 'startup', signal })
+    const offTool = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'run_code', callId: 'c-off' as ToolCallId, agent, signal } as unknown as ToolExecution,
+      { isError: false, value: 'ok', content: [{ type: 'text', text: 'X'.repeat(50_000) }] },
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(offTool).toEqual({ kind: 'accept' })
+    const offStep = await ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [userMsg('off')], turn: 1, step: 99, signal, modelSelection },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('off')] }),
+    )
+    expect(offStep.kind).toBe('enter')
+    ctx.emit('session/event', agent.session, { seq: 8 as SessionSeq, time: 1, type: 'turn/start', data: { turn: 2 } } as unknown as SessionEvent)
+    await offFork.dispose()
+
+    warnSpy.mockRestore()
+  })
+
+  it('restores stepped-down effort without reentrant SessionStore.append throws on both agent/turn-stopping and aborted turn/end', async () => {
+    class MemorySessionDataService extends SessionDataService {
+      protected async createData(header: SessionHeader, options: SessionDataCreateOptions): Promise<SessionData> {
+        return new ArraySessionData(
+          checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'),
+          this,
+        )
+      }
+      async open(): Promise<never> {
+        throw new Error('not used')
+      }
+    }
+
+    const ctx = new Context()
+    const warnings: string[] = []
+    const origLogger = ctx.logger.bind(ctx)
+    ;(ctx as unknown as { logger: (n: string) => { warn(m: string): void; error(m: unknown): void } }).logger = (n: string) => {
+      const base = origLogger(n)
+      return {
+        ...base,
+        warn: (m: string) => warnings.push(String(m)),
+        error: (m: unknown) => warnings.push(String(m)),
+      }
+    }
+
+    const dataFiber = ctx.plugin(MemorySessionDataService)
+    await dataFiber.inertia
+    const storeFiber = ctx.plugin(SessionStore)
+    await storeFiber.inertia
+    const govFiber = ctx.plugin(governorPlugin, {
+      stepDownAfterSteps: 2,
+      stepDownReasoningEffort: 'high',
+    })
+    await govFiber.inertia
+
+    const dataSvc = ctx.get('sessionData') as SessionDataService
+    const sessions = ctx.get('sessions') as SessionStore
+    const rawData = await dataSvc.create(SessionId('real-store-sess'), { delegationDepth: 0 })
+    const realSession = sessions.prepare(rawData, { mode: 'create' })
+    const detach = sessions.enter(realSession)
+    sessions.announce(realSession)
+
+    // Fold modelSelectionProjectionDefinition over real Session events just like dsh-agent-loop!
+    let projState = { lastUsed: null, pending: null } as ReturnType<typeof modelSelectionProjectionDefinition.apply>
+    ctx.on('session/event', (s, ev) => {
+      if (s.id === realSession.id) {
+        projState = modelSelectionProjectionDefinition.apply(projState, ev)
+      }
+    })
+
+    const agentModel = new AgentModel(
+      () => projState,
+      realSession,
+      { provider: 'shugu-cloud', model: 'deepseek-v4.1-flash-1017', reasoningEffort: 'max' as ReasoningEffortId },
+    )
+    const realAgent = {
+      id: realSession.id,
+      status: 'running',
+      options: { provider: 'shugu-cloud', model: 'deepseek-v4.1-flash-1017', reasoningEffort: 'max' as ReasoningEffortId },
+      model: agentModel,
+      session: realSession,
+      cancel: vi.fn(),
+    } as unknown as Agent
+
+    const signal = new AbortController().signal
+
+    // Turn 1: steps down max -> high at step 2, then restores naturally via agent/turn-stopping before turn/end!
+    realSession.append('turn/start', { turn: 1 })
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: realAgent, messages: [userMsg('t1')], turn: 1, step: 2, signal, modelSelection: agentModel.current()! },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('t1')] }),
+    )
+    expect(agentModel.current()?.reasoningEffort).toBe('high')
+
+    await ctx.serial('agent/turn-stopping', { agent: realAgent, turn: 1, signal })
+    expect(agentModel.current()?.reasoningEffort).toBe('max')
+    realSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    // Turn 2: steps down max -> high at step 2, then aborts (skipping agent/turn-stopping!) -> turn/end microtask restores max with ZERO reentrant append throw!
+    realSession.append('turn/start', { turn: 2 })
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: realAgent, messages: [userMsg('t2')], turn: 2, step: 2, signal, modelSelection: agentModel.current()! },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('t2')] }),
+    )
+    expect(agentModel.current()?.reasoningEffort).toBe('high')
+
+    realSession.append('turn/end', { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    await Promise.resolve()
+    expect(agentModel.current()?.reasoningEffort).toBe('max')
+    expect(warnings).toEqual([])
+
+    detach()
+    await govFiber.dispose()
+    await storeFiber.dispose()
+    await dataFiber.dispose()
+  })
+})

@@ -1,0 +1,106 @@
+{
+  "name": "dsh-context-governor",
+  "version": "0.1.0",
+  "type": "module",
+  "sideEffects": false,
+  "description": "Zero-prompt-bloat session context ceiling, oversized tool-result spill, adaptive reasoning tiering, and KV cache-drop governance plugin for DeepSeek Harness 0.3",
+  "license": "MIT",
+  "author": "HeZaoCha",
+  "repository": {
+    "type": "git",
+    "url": "https://cnb.cool/he.zaocha/Harness-Agent/context-governor.git"
+  },
+  "homepage": "https://cnb.cool/he.zaocha/Harness-Agent/context-governor",
+  "publishConfig": {
+    "registry": "https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/",
+    "access": "public"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "icon": "icon.svg",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js",
+      "default": "./lib/index.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.d.ts",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE",
+    "package.json"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.3.0-rc.1 <0.4"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "token-governance",
+    "compaction",
+    "kv-cache",
+    "spill"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32",
+        "linux",
+        "darwin"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "lint": "oxlint src test scripts",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "package:check": "node scripts/package-check.mjs",
+    "prepublishOnly": "node scripts/build.mjs && node scripts/package-check.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.20.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.1.0 <5",
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-commands": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-compaction": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-session-data": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-session-store": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-spill": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-token-meter": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
+    "@types/node": "^24.0.0",
+    "@vitest/coverage-v8": "^4.1.8",
+    "oxlint": "^1.92.0",
+    "semver": "7.8.6",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.8"
+  }
+}

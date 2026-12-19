@@ -1,0 +1,145 @@
+# CNB Cloud Native Build pipeline for dsh-context-governor:
+# - Multi-arch (linux amd64 + arm64) & multi-Node (Node 22 + Node 24) quality gates
+# - Automated Conventional Commits semantic tagging (cnbcool/git-auto-tag)
+# - Tag-driven ("v*") immutable release verification, CNB public npm registry publish, and Git Release creation (git:release)
+
+.verify-script: &verify-script
+  name: install, build, typecheck, lint, per-file coverage (>=90%), and isolated tarball subprocess check
+  script: |
+    set -eu
+    npm install -g pnpm@10 --no-fund --no-audit
+    pnpm install --frozen-lockfile
+    pnpm run build
+    pnpm run typecheck
+    pnpm run lint
+    pnpm run test:coverage
+    pnpm run package:check
+
+main:
+  pull_request:
+    - name: pr-linux-amd64-node24
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:24
+      stages:
+        - *verify-script
+    - name: pr-linux-amd64-node22
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:22.19.0
+      stages:
+        - *verify-script
+    - name: pr-linux-arm64-node24
+      runner:
+        tags: cnb:arch:arm64:v8
+        cpus: 4
+      docker:
+        image: node:24
+      stages:
+        - *verify-script
+
+  push:
+    - name: ci-amd64-node22
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:22.19.0
+      stages:
+        - *verify-script
+    - name: ci-arm64-node24
+      runner:
+        tags: cnb:arch:arm64:v8
+        cpus: 4
+      docker:
+        image: node:24
+      stages:
+        - *verify-script
+    - name: ci-amd64-node24-and-auto-tag
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:24
+      lock:
+        key: main-auto-tag
+        wait: true
+      stages:
+        - *verify-script
+        - name: semantic auto tag
+          image: cnbcool/git-auto-tag:latest
+          settings:
+            tagFormat: v\${version}
+            releaseRules: .ci/release-rules.json
+            toFile: tag_info.json
+            dryRun: false
+            blockWhenFail: false
+            branch: $CNB_BRANCH
+            repoUrlHttps: $CNB_REPO_URL_HTTPS
+          exports:
+            tag: NEW_TAG
+        - name: log tag outcome
+          script: |
+            echo "Auto-tag result: ${NEW_TAG:-<no-new-release>}"
+
+  auto_tag:
+    - name: manual-auto-tag
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:24
+      stages:
+        - *verify-script
+        - name: semantic auto tag
+          image: cnbcool/git-auto-tag:latest
+          settings:
+            tagFormat: v\${version}
+            releaseRules: .ci/release-rules.json
+            branch: main
+            repoUrlHttps: $CNB_REPO_URL_HTTPS
+
+"v*":
+  tag_push:
+    - name: release-publish-npm-and-git-release
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 4
+      docker:
+        image: node:24
+      lock:
+        key: npm-release-publish
+        wait: true
+      stages:
+        - name: sync tag version and run full release gates
+          script: |
+            set -eu
+            npm install -g pnpm@10 --no-fund --no-audit
+            pnpm install --frozen-lockfile
+            npm version "$CNB_BRANCH" --no-git-tag-version --allow-same-version
+            pnpm run build
+            pnpm run typecheck
+            pnpm run lint
+            pnpm run test:coverage
+            pnpm run package:check
+            node scripts/extract-release-notes.mjs "$CNB_BRANCH"
+        - name: publish package to CNB public npm registry
+          script: |
+            set -eu
+            REGISTRY="https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/"
+            AUTH_HOST="//npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/:_authToken=${CNB_TOKEN}"
+            TMP_NPMRC="$(mktemp)"
+            trap 'rm -f "$TMP_NPMRC"' EXIT
+            printf "registry=%s\n%s\nalways-auth=true\n" "$REGISTRY" "$AUTH_HOST" > "$TMP_NPMRC"
+            npm publish --ignore-scripts --userconfig "$TMP_NPMRC" --registry "$REGISTRY" --access public
+            echo "Published dsh-context-governor@${CNB_BRANCH} to ${REGISTRY}"
+        - name: create traceable CNB Git Release
+          type: git:release
+          options:
+            title: "$CNB_BRANCH"
+            descriptionFromFile: LATEST_CHANGELOG.md
+            latest: true
