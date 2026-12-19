@@ -885,10 +885,10 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     const forbiddenRes = await callRoute('/token-governor')
     expect(forbiddenRes.statusCode).toBe(403)
 
-    // Fail-closed 503 when connection service loses requestRejection
+    // Fail-closed 403 (loopback guard) when connection service lacks requestRejection and peer is missing
     ;(mockConn as { requestRejection?: unknown }).requestRejection = undefined
     const noAuthRes = await callRoute('/token-governor')
-    expect(noAuthRes.statusCode).toBe(503)
+    expect(noAuthRes.statusCode).toBe(403)
 
     // Restore auth and verify wrapHandler returns 500 cleanly if response header/rendering throws
     mockConn.requestRejection = () => undefined
@@ -906,6 +906,36 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     await fork.dispose()
     expect(webRoutes.size).toBe(0)
 
+    // Verify official DSH 0.3 authenticated Fetch route (/api/dsh-token-governor) via ctx.connection.fetch.register
+    const { ctx: connCtx } = createMockHost({})
+    const fetchRoutes = new Map<string, (req: Request) => Response | Promise<Response>>()
+    connCtx.provide('connection')
+    ;(connCtx as unknown as { connection: unknown }).connection = {
+      fetch: {
+        register(r: { path: string; fetch: (req: Request) => Response | Promise<Response> }) {
+          fetchRoutes.set(r.path, r.fetch)
+          return () => fetchRoutes.delete(r.path)
+        },
+      },
+    }
+    const connFork = connCtx.plugin(governorPlugin, { ledgerPath: 'off', dashboardDefaultLocale: 'zh', dashboardPageSize: 15 })
+    await connFork.inertia
+    const apiHandler = fetchRoutes.get('/api/dsh-token-governor')!
+    expect(apiHandler).toBeDefined()
+    const apiJsonRes = await apiHandler(new Request('http://localhost/api/dsh-token-governor'))
+    expect(apiJsonRes.status).toBe(200)
+    const apiJson = (await apiJsonRes.json()) as { uiConfig: { defaultLocale: string; pageSize: number } }
+    expect(apiJson.uiConfig).toEqual({ defaultLocale: 'zh', pageSize: 15 })
+    const apiCsvRes = await apiHandler(new Request('http://localhost/api/dsh-token-governor?format=csv'))
+    expect(apiCsvRes.status).toBe(200)
+    expect(await apiCsvRes.text()).toContain('session_id')
+    const apiHtmlRes = await apiHandler(new Request('http://localhost/api/dsh-token-governor?format=html'))
+    expect(apiHtmlRes.status).toBe(200)
+    expect(apiHtmlRes.headers.get('content-security-policy')).toContain('script-src')
+    expect(await apiHtmlRes.text()).toContain('<!DOCTYPE html>')
+    await connFork.dispose()
+    expect(fetchRoutes.size).toBe(0)
+
     // Verify Desktop Electron loopback fallback when ctx.connection is NOT mounted
     const { ctx: deskCtx } = createMockHost({})
     const deskRoutes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
@@ -918,7 +948,10 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     }
     const deskFork = deskCtx.plugin(governorPlugin, { ledgerPath: 'off' })
     await deskFork.inertia
-    const callDesk = async (remoteAddress: string | undefined, origin?: string) => {
+    const callDesk = async (
+      remoteAddress: string | undefined,
+      extraHeaders: Record<string, string> = {},
+    ) => {
       let statusCode = 0
       let body = ''
       const res = {
@@ -929,15 +962,25 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
         end(chunk?: string) { body = chunk ?? '' },
       } as unknown as ServerResponse
       await deskRoutes.get('/token-governor/api/summary')!(
-        { method: 'HEAD', url: '/token-governor/api/summary', headers: { host: '127.0.0.1:4321', ...(origin ? { origin } : {}) }, socket: { remoteAddress } } as unknown as IncomingMessage,
+        {
+          method: 'HEAD',
+          url: '/token-governor/api/summary',
+          headers: { host: '127.0.0.1:4321', ...extraHeaders },
+          socket: { remoteAddress },
+        } as unknown as IncomingMessage,
         res,
       )
       return { statusCode, body }
     }
-    expect((await callDesk('127.0.0.1', 'dsh-app://local')).statusCode).toBe(200)
+    expect((await callDesk('127.0.0.1', { origin: 'dsh-app://local' })).statusCode).toBe(200)
     expect((await callDesk('192.168.1.50')).statusCode).toBe(403)
-    expect((await callDesk('127.0.0.1', 'https://evil.example')).statusCode).toBe(403)
-    expect((await callDesk('127.0.0.1', 'not-a-url')).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', { origin: 'https://evil.example' })).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', { origin: 'not-a-url' })).statusCode).toBe(403)
+    // Reverse-proxy & DNS-rebinding guards
+    expect((await callDesk('127.0.0.1', { 'x-forwarded-for': '203.0.113.5' })).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', { host: 'app.example' })).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', { host: 'evil.example:4321', origin: 'http://evil.example:4321' })).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', { 'sec-fetch-site': 'cross-site' })).statusCode).toBe(403)
     await deskFork.dispose()
 
     // Verify ledgerPath: 'off' disables persistent store cleanly

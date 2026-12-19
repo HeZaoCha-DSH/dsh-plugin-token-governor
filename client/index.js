@@ -173,7 +173,53 @@ window.__ModuleLoader__.load({
       return nav.startsWith('zh') ? 'zh' : 'en'
     }
 
-    const endpoint = (rel) => new URL(rel, document.baseURI).pathname
+    const endpoint = (rel) => {
+      try {
+        return new URL(rel, document.baseURI).toString()
+      } catch {
+        return `/${rel.replace(/^\/+/, '')}`
+      }
+    }
+
+    function downloadBlob(filename, mime, text) {
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(new Blob([text], { type: mime }))
+      a.download = filename
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+    }
+
+    async function exportReportCsv(report) {
+      try {
+        const res = await fetch(endpoint('api/dsh-token-governor?format=csv'), { credentials: 'same-origin', cache: 'no-store' })
+        if (res.ok) {
+          downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', await res.text())
+          return
+        }
+      } catch {
+        // Fall back to client-side CSV serialization if offline.
+      }
+      const cols = [
+        'sessionId', 'date', 'governed', 'isSubagent', 'workspace', 'calls', 'totalTokens',
+        'avgTokensPerCall', 'peakPromptTokens', 'cacheHitRate', 'spilledResults',
+        'spillReReads', 'adaptiveRelaxations', 'compoundedTokensSaved', 'estCostUsd', 'estCostCny',
+      ]
+      const rows = Array.isArray(report?.topSessions) ? report.topSessions : []
+      const csv = [cols.join(',')]
+        .concat(
+          rows.map((r) =>
+            cols
+              .map((c) => {
+                let s = String(r[c] ?? '')
+                if (/^[\t\r\n]|^\s*[=+\-@]/.test(s)) s = `'${s}`
+                return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+              })
+              .join(','),
+          ),
+        )
+        .join('\n')
+      downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv)
+    }
 
     const STROKE = 'var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l2, rgba(148,163,184,0.22)))'
     const SURFACE = 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-secondary, rgba(15,23,42,0.04)))'
@@ -199,7 +245,25 @@ window.__ModuleLoader__.load({
         setLoading(true)
         setError(null)
         try {
-          const res = await fetch(endpoint('token-governor/api/summary'), { credentials: 'same-origin' })
+          // Prefer official DSH 0.3 authenticated Fetch route (resolved via document.baseURI for subpath proxies & Desktop IPC),
+          // falling back cleanly to direct webServer summary route on older hosts.
+          let res
+          try {
+            res = await fetch(endpoint('api/dsh-token-governor'), {
+              credentials: 'same-origin',
+              headers: { accept: 'application/json' },
+              cache: 'no-store',
+            })
+          } catch {
+            res = undefined
+          }
+          if (!res || (!res.ok && res.status === 404)) {
+            res = await fetch(endpoint('token-governor/api/summary'), {
+              credentials: 'same-origin',
+              headers: { accept: 'application/json' },
+              cache: 'no-store',
+            })
+          }
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
           const data = await res.json()
           setReport(data)
@@ -295,6 +359,23 @@ window.__ModuleLoader__.load({
         marginTop: 8,
       }
 
+      const openFullHtml = async () => {
+        const isHttp = typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')
+        if (isHttp) {
+          window.open(endpoint('api/dsh-token-governor?format=html'), '_blank', 'noopener,noreferrer')
+          return
+        }
+        // In Electron Desktop (dsh-app: / file:), download the self-contained HTML so shell CSP & popup blockers never break it.
+        try {
+          const res = await fetch(endpoint('api/dsh-token-governor?format=html'), { credentials: 'same-origin', cache: 'no-store' })
+          if (res.ok) {
+            downloadBlob('dsh-token-governor-bi.html', 'text/html;charset=utf-8', await res.text())
+          }
+        } catch {
+          // Ignore transient fetch failure.
+        }
+      }
+
       const header = h('div', { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
         h('div', null,
           h('div', { style: { fontSize: 15, fontWeight: 700, letterSpacing: '-0.01em' } }, dict.title),
@@ -308,9 +389,9 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
           h('button', { type: 'button', style: btnStyle, onClick: toggleLang }, dict.langSwitch),
           h('button', { type: 'button', style: btnStyle, onClick: () => void loadReport(), disabled: loading }, loading ? dict.refreshing : dict.refresh),
-          h('a', { href: endpoint('token-governor'), target: '_blank', rel: 'noreferrer', style: { ...btnStyle, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' } }, dict.openFull),
-          h('a', { href: endpoint('token-governor/api/export.csv'), download: 'dsh-token-governor-bi.csv', style: { ...btnStyle, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' } }, dict.exportCsv),
-          h('a', { href: endpoint('token-governor/api/summary'), download: 'dsh-token-governor-bi.json', style: { ...btnStyle, textDecoration: 'none', display: 'inline-flex', alignItems: 'center' } }, dict.exportJson),
+          h('button', { type: 'button', style: btnStyle, onClick: () => void openFullHtml(), disabled: !report }, dict.openFull),
+          h('button', { type: 'button', style: btnStyle, onClick: () => report && exportReportCsv(report), disabled: !report }, dict.exportCsv),
+          h('button', { type: 'button', style: btnStyle, onClick: () => report && downloadBlob('dsh-token-governor-bi.json', 'application/json', JSON.stringify(report, null, 2)), disabled: !report }, dict.exportJson),
         ),
       )
 

@@ -50,7 +50,17 @@ interface MinimalWebServer {
   register(route: MinimalWebRoute): () => void
 }
 
+interface MinimalConnectionFetchRoute {
+  readonly path: string
+  readonly methods: readonly string[]
+  readonly requestBody?: 'none' | 'buffered' | 'stream' | undefined
+  readonly fetch: (request: Request) => Response | Promise<Response>
+}
+
 interface MinimalConnectionHandle {
+  readonly fetch?: {
+    register(route: MinimalConnectionFetchRoute): () => void
+  } | undefined
   requestRejection?(request: {
     readonly headers: IncomingMessage['headers']
     readonly method?: string | undefined
@@ -726,7 +736,109 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  // 7. Authenticated live BI Web Panel when DSH runs in Desktop or Web UI mode (ctx.webServer)
+  // 7. Live BI Panel API: shared single-flight cache serving both Electron IPC (ctx.connection.fetch) and Web HTTP (ctx.webServer)
+  const REPORT_CACHE_TTL_MS = 15_000
+  let cachedReport: { report: Awaited<ReturnType<typeof buildBiReport>>; expiresAt: number } | undefined
+  let inFlightReport: Promise<Awaited<ReturnType<typeof buildBiReport>>> | undefined
+
+  const loadLiveReport = (): Promise<Awaited<ReturnType<typeof buildBiReport>>> => {
+    const now = Date.now()
+    if (cachedReport !== undefined && cachedReport.expiresAt > now) {
+      return Promise.resolve(cachedReport.report)
+    }
+    if (inFlightReport !== undefined) return inFlightReport
+    inFlightReport = (async () => {
+      await ledgerStore?.flush()
+      const report = await buildBiReport({
+        ledgerPath: resolvedLedgerPath,
+        liveSnapshots: ledger.snapshotAll(),
+        pricing,
+      })
+      cachedReport = { report, expiresAt: Date.now() + REPORT_CACHE_TTL_MS }
+      return report
+    })().finally(() => {
+      inFlightReport = undefined
+    })
+    return inFlightReport
+  }
+
+  const buildSummaryPayload = async () => ({
+    ...(await loadLiveReport()),
+    uiConfig: {
+      defaultLocale: config.dashboardDefaultLocale,
+      pageSize: config.dashboardPageSize,
+    },
+  })
+
+  // 7a. Official DSH 0.3 authenticated Fetch route (/api/dsh-token-governor) — works over Electron Desktop IPC AND dsh web HTTP.
+  ctx.inject(['connection'], (connCtx) => {
+    const conn = (connCtx as { connection?: MinimalConnectionHandle }).connection
+    if (typeof conn?.fetch?.register !== 'function') return
+    connCtx.effect(
+      () =>
+        conn.fetch!.register({
+          path: '/api/dsh-token-governor',
+          methods: ['GET'],
+          requestBody: 'none',
+          fetch: async (request: Request): Promise<Response> => {
+            try {
+              const url = new URL(request.url, 'http://localhost')
+              const fmt = url.searchParams.get('format')
+              if (fmt === 'csv') {
+                return new Response(renderBiCsv(await loadLiveReport()), {
+                  status: 200,
+                  headers: {
+                    'content-type': 'text/csv; charset=utf-8',
+                    'content-disposition': 'attachment; filename="dsh-token-governor-bi.csv"',
+                    'cache-control': 'no-store',
+                    'x-content-type-options': 'nosniff',
+                  },
+                })
+              }
+              if (fmt === 'html') {
+                const nonce = randomUUID().replace(/-/gu, '')
+                return new Response(
+                  renderBiHtml(await loadLiveReport(), {
+                    scriptNonce: nonce,
+                    defaultLocale: config.dashboardDefaultLocale,
+                    pageSize: config.dashboardPageSize,
+                  }),
+                  {
+                    status: 200,
+                    headers: {
+                      'content-type': 'text/html; charset=utf-8',
+                      'cache-control': 'no-store',
+                      'x-content-type-options': 'nosniff',
+                      'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; frame-ancestors 'none'`,
+                    },
+                  },
+                )
+              }
+              return new Response(JSON.stringify(await buildSummaryPayload()), {
+                status: 200,
+                headers: {
+                  'content-type': 'application/json; charset=utf-8',
+                  'cache-control': 'no-store',
+                  'x-content-type-options': 'nosniff',
+                },
+              })
+            } catch (err) {
+              logWarn(
+                ctx,
+                `dsh-token-governor: /api/dsh-token-governor failed: ${err instanceof Error ? err.message : String(err)}`,
+              )
+              return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
+                status: 500,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              })
+            }
+          },
+        }),
+      'dsh-token-governor: connection fetch route',
+    )
+  })
+
+  // 7b. Direct browser HTTP routes (/token-governor) when ctx.webServer is mounted.
   ctx.inject(['webServer'], (webCtx) => {
     const webServer = (webCtx as { webServer?: MinimalWebServer }).webServer
     if (webServer?.register === undefined) return
@@ -740,12 +852,7 @@ export function apply(ctx: Context, config: Config): void {
         return false
       }
       const conn = webCtx.get?.('connection') as MinimalConnectionHandle | undefined
-      if (conn !== undefined) {
-        if (typeof conn.requestRejection !== 'function') {
-          res.statusCode = 503
-          res.end('Authentication service unavailable')
-          return false
-        }
+      if (typeof conn?.requestRejection === 'function') {
         const rej = conn.requestRejection({ headers: req.headers, method: req.method, url: req.url })
         if (rej !== undefined && rej !== null) {
           res.statusCode = typeof rej === 'number' ? rej : rej.status
@@ -754,19 +861,36 @@ export function apply(ctx: Context, config: Config): void {
         }
         return true
       }
-      // Desktop Electron local-only fallback when ctx.connection is not mounted:
-      // strictly require loopback peer and same-host/dsh-app origin (fail-closed otherwise).
+      // Local loopback fallback when connection.requestRejection is absent:
+      // strictly require loopback peer, loopback Host header (blocks DNS rebinding & reverse proxies),
+      // absence of proxy forwarding headers, and non-cross-site origin.
       const peer = req.socket?.remoteAddress
       if (typeof peer !== 'string' || !LOOPBACK_RE.test(peer)) {
         res.statusCode = 403
         res.end('Forbidden: loopback access only')
         return false
       }
+      if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) {
+        res.statusCode = 403
+        res.end('Forbidden: proxied requests require connection authentication')
+        return false
+      }
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : ''
+      if (!/^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])(?::\d+)?$/iu.test(hostHeader)) {
+        res.statusCode = 403
+        res.end('Forbidden: loopback host required')
+        return false
+      }
+      if (req.headers['sec-fetch-site'] === 'cross-site') {
+        res.statusCode = 403
+        res.end('Forbidden: cross-site request')
+        return false
+      }
       const origin = req.headers.origin
       if (typeof origin === 'string' && origin.length > 0) {
         try {
           const parsed = new URL(origin)
-          if (parsed.protocol !== 'dsh-app:' && parsed.host !== req.headers.host) {
+          if (parsed.protocol !== 'dsh-app:' && parsed.host !== hostHeader) {
             res.statusCode = 403
             res.end('Forbidden: cross-origin request')
             return false
@@ -778,32 +902,6 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
       return true
-    }
-
-    // Single-flight coalescing + 15s TTL cache prevents concurrent HTTP scans from saturating host CPU/I/O.
-    const REPORT_CACHE_TTL_MS = 15_000
-    let cachedReport: { report: Awaited<ReturnType<typeof buildBiReport>>; expiresAt: number } | undefined
-    let inFlightReport: Promise<Awaited<ReturnType<typeof buildBiReport>>> | undefined
-
-    const loadLiveReport = (): Promise<Awaited<ReturnType<typeof buildBiReport>>> => {
-      const now = Date.now()
-      if (cachedReport !== undefined && cachedReport.expiresAt > now) {
-        return Promise.resolve(cachedReport.report)
-      }
-      if (inFlightReport !== undefined) return inFlightReport
-      inFlightReport = (async () => {
-        await ledgerStore?.flush()
-        const report = await buildBiReport({
-          ledgerPath: resolvedLedgerPath,
-          liveSnapshots: ledger.snapshotAll(),
-          pricing,
-        })
-        cachedReport = { report, expiresAt: Date.now() + REPORT_CACHE_TTL_MS }
-        return report
-      })().finally(() => {
-        inFlightReport = undefined
-      })
-      return inFlightReport
     }
 
     const wrapHandler = (
@@ -862,15 +960,7 @@ export function apply(ctx: Context, config: Config): void {
             res.end()
             return
           }
-          res.end(
-            JSON.stringify({
-              ...(await loadLiveReport()),
-              uiConfig: {
-                defaultLocale: config.dashboardDefaultLocale,
-                pageSize: config.dashboardPageSize,
-              },
-            }),
-          )
+          res.end(JSON.stringify(await buildSummaryPayload()))
         }),
       }),
       webServer.register({
