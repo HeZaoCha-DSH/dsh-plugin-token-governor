@@ -208,7 +208,60 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(report.skippedFiles).toBe(2)
     expect(report.overall.sessions).toBe(0)
     expect(report.comparison.hasBaselineAndGoverned).toBe(false)
-    expect(renderBiHtml(report)).toContain('No daily session usage data yet.')
+    expect(renderBiHtml(report, { scriptNonce: 'test-nonce-123' })).toContain('nonce="test-nonce-123"')
     expect(renderBiCsv(report).trim().split('\n')).toHaveLength(1)
+  })
+
+  it('covers legacy usage field fallbacks, nested session path ids, and duplicate session deduplication', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-bi-edge-'))
+    tempDirs.push(dir)
+    const nested = join(dir, 'ws-sub', 'sess-dir')
+    await mkdir(nested, { recursive: true })
+    // Header without id -> exercises fallbackSessionIdFromPath on session.v4.jsonl,
+    // plus legacy promptTokens/cachedInputTokens/completionTokens fields and delegationDepth > 0.
+    const legacyLines = [
+      JSON.stringify({ delegationDepth: 1, cwd: 'C:/proj' }),
+      JSON.stringify({
+        type: 'assistant/message',
+        time: Date.parse('2026-12-18T10:00:00Z'),
+        data: { usage: { promptTokens: 5000, cachedInputTokens: 4000, completionTokens: 200 } },
+      }),
+      '{"type":"assistant/message","data":{"usage":INVALID',
+      JSON.stringify({ type: 'user/message', data: { usage: {} } }),
+    ].join('\n')
+    await writeFile(join(nested, 'session.v4.jsonl'), legacyLines, 'utf8')
+
+    // Duplicate session id across two files: second has more calls and should win.
+    await writeFile(
+      join(dir, 'dup-a.jsonl'),
+      [
+        JSON.stringify({ id: 'dup-sess', createdAt: Date.parse('2026-12-18T11:00:00Z') }),
+        JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 10 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'dup-b.jsonl'),
+      [
+        JSON.stringify({ id: 'dup-sess', createdAt: Date.parse('2026-12-18T11:00:00Z') }),
+        JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 10 } } }),
+        JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 200, outputTokens: 20 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const report = await buildBiReport({
+      sessionsDir: dir,
+      ledgerPath: null,
+      since: 'not-a-valid-date',
+      maxFiles: 10,
+    })
+    expect(report.overall.sessions).toBe(2)
+    expect(report.overall.subagentSessions).toBe(1)
+    expect(report.overall.calls).toBe(3)
+    const fallbackRow = report.topSessions.find((r) => r.sessionId === 'sess-dir/session.v4.jsonl')
+    expect(fallbackRow?.isSubagent).toBe(true)
+    const dupRow = report.topSessions.find((r) => r.sessionId === 'dup-sess')
+    expect(dupRow?.calls).toBe(2)
   })
 })
