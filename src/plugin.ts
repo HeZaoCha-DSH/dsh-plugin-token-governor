@@ -726,10 +726,12 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  // 7. Optional fail-closed authenticated live BI Web Panel when DSH runs in Web UI mode (ctx.webServer + ctx.connection)
-  ctx.inject(['webServer', 'connection'], (webCtx) => {
+  // 7. Authenticated live BI Web Panel when DSH runs in Desktop or Web UI mode (ctx.webServer)
+  ctx.inject(['webServer'], (webCtx) => {
     const webServer = (webCtx as { webServer?: MinimalWebServer }).webServer
     if (webServer?.register === undefined) return
+
+    const LOOPBACK_RE = /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/u
 
     const authorize = (req: IncomingMessage, res: ServerResponse): boolean => {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -737,19 +739,43 @@ export function apply(ctx: Context, config: Config): void {
         res.end('Method Not Allowed')
         return false
       }
-      const conn =
-        (webCtx as { connection?: MinimalConnectionHandle }).connection ??
-        (webCtx.get?.('connection') as MinimalConnectionHandle | undefined)
-      if (typeof conn?.requestRejection !== 'function') {
-        res.statusCode = 503
-        res.end('Authentication service unavailable')
+      const conn = webCtx.get?.('connection') as MinimalConnectionHandle | undefined
+      if (conn !== undefined) {
+        if (typeof conn.requestRejection !== 'function') {
+          res.statusCode = 503
+          res.end('Authentication service unavailable')
+          return false
+        }
+        const rej = conn.requestRejection({ headers: req.headers, method: req.method, url: req.url })
+        if (rej !== undefined && rej !== null) {
+          res.statusCode = typeof rej === 'number' ? rej : rej.status
+          res.end(typeof rej === 'number' ? 'Unauthorized' : (rej.message ?? 'Unauthorized'))
+          return false
+        }
+        return true
+      }
+      // Desktop Electron local-only fallback when ctx.connection is not mounted:
+      // strictly require loopback peer and same-host/dsh-app origin (fail-closed otherwise).
+      const peer = req.socket?.remoteAddress
+      if (typeof peer !== 'string' || !LOOPBACK_RE.test(peer)) {
+        res.statusCode = 403
+        res.end('Forbidden: loopback access only')
         return false
       }
-      const rej = conn.requestRejection({ headers: req.headers, method: req.method, url: req.url })
-      if (rej !== undefined && rej !== null) {
-        res.statusCode = typeof rej === 'number' ? rej : rej.status
-        res.end(typeof rej === 'number' ? 'Unauthorized' : (rej.message ?? 'Unauthorized'))
-        return false
+      const origin = req.headers.origin
+      if (typeof origin === 'string' && origin.length > 0) {
+        try {
+          const parsed = new URL(origin)
+          if (parsed.protocol !== 'dsh-app:' && parsed.host !== req.headers.host) {
+            res.statusCode = 403
+            res.end('Forbidden: cross-origin request')
+            return false
+          }
+        } catch {
+          res.statusCode = 403
+          res.end('Forbidden: invalid origin')
+          return false
+        }
       }
       return true
     }

@@ -126,13 +126,13 @@ describe('Package manifest, slim public surface, and isolated npm pack contract'
              let registered = null;
              const sandbox = { window: { __ModuleLoader__: { load: (def) => { registered = def } } } };
              vm.runInNewContext(fs.readFileSync(${JSON.stringify(clientPath)}, 'utf8'), sandbox);
-             const fakeReact = { createElement: (t, p, ...c) => ({ t, p, c }), useState: (v) => [typeof v === 'function' ? v() : v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useCallback: (f) => f };
+             const fakeReact = { createElement: (t, p, ...c) => ({ t, p, c }), useState: (v) => [typeof v === 'function' ? v() : v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useCallback: (f) => f, useRef: (v) => ({ current: v }) };
              const mod = registered.factory((id) => (id === 'react' ? fakeReact : {}));
              const slots = [];
              const locales = [];
              mod.apply({
                effect: (fn) => fn(),
-               locale: { register: (ns, d) => locales.push([ns, Object.keys(d).sort()]) },
+               locale: { register: (ns, d) => locales.push([ns, Object.keys(d).sort()]), bind: () => (k) => k },
                slots: {
                  inject: (name, cb) => { slots.push(name); cb(); },
                  register: (opts, comp) => ({ opts, comp }),
@@ -146,7 +146,7 @@ describe('Package manifest, slim public surface, and isolated npm pack contract'
         expect(clientProbe.status).toBe(0)
         expect(JSON.parse(clientProbe.stdout.trim())).toEqual({
           id: 'dsh-token-governor',
-          slots: ['plugins.detail.section'],
+          slots: ['settings.section', 'settings.section.icon', 'plugins.detail.section'],
           locales: [['dsh-token-governor', ['en', 'zh']]],
         })
       } finally {

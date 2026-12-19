@@ -906,6 +906,40 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     await fork.dispose()
     expect(webRoutes.size).toBe(0)
 
+    // Verify Desktop Electron loopback fallback when ctx.connection is NOT mounted
+    const { ctx: deskCtx } = createMockHost({})
+    const deskRoutes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void | Promise<void>>()
+    deskCtx.provide('webServer')
+    ;(deskCtx as unknown as { webServer: unknown }).webServer = {
+      register(r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }) {
+        deskRoutes.set(r.path, r.handler)
+        return () => deskRoutes.delete(r.path)
+      },
+    }
+    const deskFork = deskCtx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await deskFork.inertia
+    const callDesk = async (remoteAddress: string | undefined, origin?: string) => {
+      let statusCode = 0
+      let body = ''
+      const res = {
+        get statusCode() { return statusCode },
+        set statusCode(v: number) { statusCode = v },
+        headersSent: false,
+        setHeader() {},
+        end(chunk?: string) { body = chunk ?? '' },
+      } as unknown as ServerResponse
+      await deskRoutes.get('/token-governor/api/summary')!(
+        { method: 'HEAD', url: '/token-governor/api/summary', headers: { host: '127.0.0.1:4321', ...(origin ? { origin } : {}) }, socket: { remoteAddress } } as unknown as IncomingMessage,
+        res,
+      )
+      return { statusCode, body }
+    }
+    expect((await callDesk('127.0.0.1', 'dsh-app://local')).statusCode).toBe(200)
+    expect((await callDesk('192.168.1.50')).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', 'https://evil.example')).statusCode).toBe(403)
+    expect((await callDesk('127.0.0.1', 'not-a-url')).statusCode).toBe(403)
+    await deskFork.dispose()
+
     // Verify ledgerPath: 'off' disables persistent store cleanly
     const noLedgerFork = ctx.plugin(governorPlugin, { ledgerPath: 'off' })
     await noLedgerFork.inertia

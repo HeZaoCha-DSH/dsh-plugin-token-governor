@@ -14,6 +14,7 @@ window.__ModuleLoader__.load({
 
     const I18N = {
       zh: {
+        navLabel: 'Token 治理看板',
         title: 'Token 治理与 BI 节省看板',
         subtitle: '扫描 {files} 份日志 · {sessions} 个活跃会话 · {calls} 次调用 · 账本 {ledger} 会话',
         refresh: '刷新数据',
@@ -80,6 +81,7 @@ window.__ModuleLoader__.load({
         pricingNote: '参考单价：未命中 ${uncached}/M · 缓存命中 ${cache}/M · 输出 ${out}/M（1 USD = ¥{rate}）',
       },
       en: {
+        navLabel: 'Token Governor',
         title: 'Token Governance & BI Savings Dashboard',
         subtitle: '{files} logs scanned · {sessions} active sessions · {calls} calls · {ledger} ledger sessions',
         refresh: 'Refresh',
@@ -282,12 +284,15 @@ window.__ModuleLoader__.load({
         display: 'flex',
         flexDirection: 'column',
         gap: 14,
+        width: '100%',
+        minWidth: 0,
+        boxSizing: 'border-box',
         padding: 16,
         borderRadius: RADIUS,
         border: `1px solid ${STROKE}`,
         background: SURFACE,
         color: TEXT_PRI,
-        marginTop: 12,
+        marginTop: 8,
       }
 
       const header = h('div', { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
@@ -508,6 +513,22 @@ window.__ModuleLoader__.load({
       return h('section', { style: wrapStyle, 'data-dsh-token-governor-bi': '1' }, header, kpiGrid, healthStrip, breakdown, tableSection)
     }
 
+    function NavIcon({ size, active }) {
+      const edge = typeof size === 'number' ? size : 16
+      return h('svg', {
+        width: edge,
+        height: edge,
+        viewBox: '0 0 24 24',
+        fill: 'none',
+        'aria-hidden': true,
+        style: { display: 'block', opacity: active === false ? 0.75 : 1 },
+      },
+        h('rect', { x: 3, y: 12, width: 4, height: 9, rx: 1, fill: 'currentColor' }),
+        h('rect', { x: 10, y: 7, width: 4, height: 14, rx: 1, fill: 'currentColor' }),
+        h('rect', { x: 17, y: 3, width: 4, height: 18, rx: 1, fill: 'currentColor' }),
+      )
+    }
+
     function matchesSubject(subject) {
       if (!subject || typeof subject !== 'object') return false
       return subject.pkg === PACKAGE || subject.id === PLUGIN_ID || subject.row?.name === PACKAGE
@@ -517,6 +538,41 @@ window.__ModuleLoader__.load({
     module.exports.inject = ['slots', 'locale']
     module.exports.apply = function apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh: I18N.zh, en: I18N.en }), 'dsh-token-governor: locale')
+      const t = ctx.locale.bind(NS)
+
+      // 1. Top-level built-in Settings sidebar tab ("Token 治理看板" / "Token Governor") + icon
+      ctx.slots.inject('settings.section', () => {
+        const disposers = [
+          ctx.slots.register(
+            {
+              name: 'settings.section',
+              id: PACKAGE,
+              order: 40,
+              label: () => t('navLabel'),
+              locale: NS,
+            },
+            () => h(EmbeddedBiDashboard, null),
+          ),
+        ]
+        try {
+          const iconInject = ctx.slots.inject('settings.section.icon', () =>
+            ctx.slots.register(
+              { name: 'settings.section.icon', id: PACKAGE, locale: NS },
+              (iconProps) => h(NavIcon, iconProps),
+            ),
+          )
+          if (typeof iconInject === 'function') disposers.push(iconInject)
+        } catch {
+          // Older hosts without settings.section.icon still render the section label cleanly.
+        }
+        return () => {
+          for (const d of disposers) {
+            if (typeof d === 'function') d()
+          }
+        }
+      })
+
+      // 2. Also mount on the plugin's own detail page inside Settings -> Plugins
       ctx.slots.inject('plugins.detail.section', () =>
         ctx.slots.register(
           { name: 'plugins.detail.section', id: 'token-governor-bi-dashboard', locale: NS },
