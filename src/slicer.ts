@@ -38,12 +38,52 @@ export interface SliceOutcome {
   spilled: boolean
   charsSaved: number
   content: ContentBlock[]
+  spillLocator?: string | undefined
 }
 
 /** Exact code-point scan cutoff; larger payloads report UTF-16 unit counts in O(1) without scanning the middle. */
 const EXACT_COUNT_UTF16_LIMIT = 65_536
 /** Safety cap (~32 MiB UTF-16) above which multi-block payloads skip full-string join/spill to prevent V8 heap spikes. */
 const MAX_SPILL_UTF16_UNITS = 16_777_216
+/** Cap semantic anchor scan window in the omitted middle to 256 KiB so hot-path latency stays strictly O(1). */
+const MAX_ANCHOR_SCAN_UTF16 = 262_144
+const MAX_ANCHOR_LINES = 10
+const MAX_ANCHOR_CHARS = 1_200
+const SEMANTIC_ANCHOR_RE =
+  /^\s*(?:FAIL\b|ERROR\b|FATAL\b|AssertionError\b|TypeError\b|ReferenceError\b|SyntaxError\b|RangeError\b|Traceback\b|panic:|error\[E\d+\]|✖|❌|at\s+(?:[^\s(]+\s+\()?[^\s():]+:\d+:\d+\)?|diff --git |@@ -\d+)/u
+
+/**
+ * Extract high-signal diagnostic/diff anchor lines with 1-based line numbers from the omitted middle
+ * so test failures, stack traces, and diff headers are never silently lost during slicing.
+ */
+export function extractSemanticAnchors(omittedMiddle: string, startLineNumber = 1): string {
+  if (omittedMiddle.length === 0) return ''
+  const sample =
+    omittedMiddle.length > MAX_ANCHOR_SCAN_UTF16 ? omittedMiddle.slice(0, MAX_ANCHOR_SCAN_UTF16) : omittedMiddle
+  const seen = new Set<string>()
+  const picked: string[] = []
+  let usedChars = 0
+  let lineNo = Math.max(1, startLineNumber)
+  let pos = 0
+  while (pos <= sample.length && picked.length < MAX_ANCHOR_LINES) {
+    const nl = sample.indexOf('\n', pos)
+    const rawLine = nl < 0 ? sample.slice(pos) : sample.slice(pos, nl)
+    if (rawLine.length > 0 && SEMANTIC_ANCHOR_RE.test(rawLine)) {
+      const cleaned = sanitizeInlineLabel(rawLine, 140)
+      if (!seen.has(cleaned)) {
+        const entry = `  [L${lineNo}] ${cleaned}`
+        if (usedChars + entry.length + 1 > MAX_ANCHOR_CHARS) break
+        seen.add(cleaned)
+        picked.push(entry)
+        usedChars += entry.length + 1
+      }
+    }
+    if (nl < 0) break
+    pos = nl + 1
+    lineNo += 1
+  }
+  return picked.length > 0 ? `\nKey diagnostics preserved from omitted middle:\n${picked.join('\n')}` : ''
+}
 
 function isSurrogatePairAt(text: string, index: number): boolean {
   if (index + 1 >= text.length) return false
@@ -237,12 +277,40 @@ export async function sliceToolResultContent(
   const totalDisplay = exactTotalCp ?? joinedUtf16Total
   const unitLabel = exactTotalCp !== undefined ? 'chars' : 'UTF-16 units'
 
-  const buildMarker = (ref: SpillSavedRef | undefined): string => {
+  // Extract high-signal diagnostic anchors from the omitted middle (bounded O(1) scan) before discarding it.
+  let omittedPreview = ''
+  if (headTextPos === tailTextPos) {
+    omittedPreview = textAt(headTextPos).slice(headEndUtf16, tailStartUtf16)
+  } else {
+    const parts: string[] = []
+    let budget = MAX_ANCHOR_SCAN_UTF16
+    const firstRem = textAt(headTextPos).slice(headEndUtf16)
+    parts.push(firstRem.slice(0, budget))
+    budget -= parts[0]!.length
+    for (let t = headTextPos + 1; t < tailTextPos && budget > 0; t += 1) {
+      const seg = textAt(t).slice(0, budget)
+      parts.push(seg)
+      budget -= seg.length
+    }
+    if (budget > 0) parts.push(textAt(tailTextPos).slice(0, Math.min(tailStartUtf16, budget)))
+    omittedPreview = parts.join('\n')
+  }
+  let startLineNumber = 1
+  for (let t = 0; t <= headTextPos; t += 1) {
+    const seg = t === headTextPos ? textAt(t).slice(0, headEndUtf16) : textAt(t)
+    for (let k = 0; k < seg.length; k += 1) {
+      if (seg.charCodeAt(k) === 10) startLineNumber += 1
+    }
+    if (t < headTextPos) startLineNumber += 1
+  }
+  const rawAnchorBlock = extractSemanticAnchors(omittedPreview, startLineNumber)
+
+  const buildMarker = (ref: SpillSavedRef | undefined, anchorBlock = ''): string => {
     const spillLine =
       ref !== undefined
         ? ` Full output (${ref.bytes} bytes) saved to ${sanitizeInlineLabel(String(ref.locator), 256)} — ${sanitizeInlineLabel(ref.retrievalHint, 256)}`
         : ''
-    return `\n\n… [dsh-token-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] …\n\n`
+    return `\n\n… [dsh-token-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] …${anchorBlock}\n\n`
   }
 
   // Pre-spill shrink check: never write an orphan spill file if slicing cannot reduce inline size.
@@ -253,9 +321,23 @@ export async function sliceToolResultContent(
     return noOp()
   }
 
+  // Reserve spill-hint slack before embedding semantic anchors so anchors never starve spilling.
+  let chosenAnchorBlock = ''
+  if (rawAnchorBlock.length > 0) {
+    const spillSlack = options.spillStore !== undefined ? 160 : 0
+    const withAnchors = buildMarker(undefined, rawAnchorBlock)
+    const withAnchorsCp = exactTotalCp !== undefined ? countCodePoints(withAnchors) : 0
+    if (
+      retainedJoinedUtf16 + withAnchors.length + spillSlack < joinedUtf16Total &&
+      (exactTotalCp === undefined || headConsumedCp + tailConsumedCp + withAnchorsCp + spillSlack < exactTotalCp)
+    ) {
+      chosenAnchorBlock = rawAnchorBlock
+    }
+  }
+
   let spillRef: SpillSavedRef | undefined
-  let finalMarker = baseMarker
-  let finalMarkerCp = baseMarkerCp
+  let finalMarker = buildMarker(undefined, chosenAnchorBlock)
+  let finalMarkerCp = exactTotalCp !== undefined ? countCodePoints(finalMarker) : 0
   const canFitSpillHint =
     retainedJoinedUtf16 + baseMarker.length + 120 < joinedUtf16Total &&
     (exactTotalCp === undefined || headConsumedCp + tailConsumedCp + baseMarkerCp + 80 < exactTotalCp)
@@ -284,15 +366,27 @@ export async function sliceToolResultContent(
         suggestedName: sanitizeBaseName(options.toolName),
         content: fullText,
       })
-      const withSpill = buildMarker(candidate)
-      const withSpillCp = exactTotalCp !== undefined ? countCodePoints(withSpill) : 0
+      const withSpillAndAnchors = buildMarker(candidate, chosenAnchorBlock)
+      const withSpillAndAnchorsCp = exactTotalCp !== undefined ? countCodePoints(withSpillAndAnchors) : 0
       if (
-        retainedJoinedUtf16 + withSpill.length < joinedUtf16Total &&
-        (exactTotalCp === undefined || headConsumedCp + tailConsumedCp + withSpillCp < exactTotalCp)
+        retainedJoinedUtf16 + withSpillAndAnchors.length < joinedUtf16Total &&
+        (exactTotalCp === undefined || headConsumedCp + tailConsumedCp + withSpillAndAnchorsCp < exactTotalCp)
       ) {
         spillRef = candidate
-        finalMarker = withSpill
-        finalMarkerCp = withSpillCp
+        finalMarker = withSpillAndAnchors
+        finalMarkerCp = withSpillAndAnchorsCp
+      } else if (chosenAnchorBlock.length > 0) {
+        // Fall back to spill marker without anchors rather than stranding an orphan spill file.
+        const withSpillOnly = buildMarker(candidate, '')
+        const withSpillOnlyCp = exactTotalCp !== undefined ? countCodePoints(withSpillOnly) : 0
+        if (
+          retainedJoinedUtf16 + withSpillOnly.length < joinedUtf16Total &&
+          (exactTotalCp === undefined || headConsumedCp + tailConsumedCp + withSpillOnlyCp < exactTotalCp)
+        ) {
+          spillRef = candidate
+          finalMarker = withSpillOnly
+          finalMarkerCp = withSpillOnlyCp
+        }
       }
     } catch {
       spillRef = undefined
@@ -333,5 +427,6 @@ export async function sliceToolResultContent(
     spilled: spillRef !== undefined,
     charsSaved,
     content: nextContent,
+    spillLocator: spillRef !== undefined ? String(spillRef.locator) : undefined,
   }
 }

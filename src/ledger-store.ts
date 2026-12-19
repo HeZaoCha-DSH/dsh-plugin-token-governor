@@ -35,6 +35,8 @@ export interface LedgerRecord {
   readonly compoundedTokensSaved: number
   readonly effortAdjustments: number
   readonly runawayHalts: number
+  readonly spillReReads?: number | undefined
+  readonly adaptiveRelaxations?: number | undefined
 }
 
 export function resolveDshHome(): string {
@@ -52,6 +54,10 @@ export function resolveDefaultSessionsDir(): string {
 
 export function resolveDefaultReportDir(): string {
   return join(resolveDshHome(), 'data', 'token-governor')
+}
+
+export function resolveDefaultScanCachePath(): string {
+  return join(resolveDefaultReportDir(), 'scan-cache.json')
 }
 
 /**
@@ -101,6 +107,8 @@ export function toLedgerRecord(stats: SessionStats): LedgerRecord {
     compoundedTokensSaved: stats.compoundedTokensSaved,
     effortAdjustments: stats.effortAdjustments,
     runawayHalts: stats.runawayHalts,
+    spillReReads: stats.spillReReads,
+    adaptiveRelaxations: stats.adaptiveRelaxations,
   }
 }
 
@@ -155,6 +163,8 @@ function parseLedgerLine(line: string): LedgerRecord | null {
       compoundedTokensSaved: numField(raw, 'compoundedTokensSaved'),
       effortAdjustments: numField(raw, 'effortAdjustments'),
       runawayHalts: numField(raw, 'runawayHalts'),
+      spillReReads: numField(raw, 'spillReReads'),
+      adaptiveRelaxations: numField(raw, 'adaptiveRelaxations'),
     }
   } catch {
     return null

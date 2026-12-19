@@ -5,6 +5,15 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-20
+
+### Added
+
+- **Persistent Disk Scan Cache + Off-Main-Thread `worker_threads` BI Scanner** (`src/bi-scanner.ts`, `src/bi.ts`, `src/cli.ts`): atomic `$DSH_HOME/data/token-governor/scan-cache.json` incremental index (strict schema validation + prototype-pollution protection), byte-level `Buffer.includes` pre-filter, LPT size-balanced `worker_threads` pool on POSIX / dedicated non-blocking background worker on Windows, and CLI `--no-cache` flag.
+- **ZSTD Decompression Bomb & O(N²) CPU DoS Guard** (`src/bi-scanner.ts`): enforces native `maxOutputLength` cumulative decompressed byte cap (256 MiB), expansion ratio cap (200x above 4 MiB floor), and bounded magic-byte coalescing lookahead/attempts.
+- **Structure-Aware Semantic Slicer** (`src/slicer.ts`): preserves high-signal diagnostic anchors (`FAIL`, `ERROR`, `AssertionError`, named JS/TS stack frames `at fn (file:line:col)`, `diff --git`, `@@` hunks) with 1-based line numbers from omitted middles while preserving strict shrink and spill-backup invariants.
+- **Spill Re-read Tracking & Adaptive Threshold Relaxation** (`src/plugin.ts`, `src/telemetry.ts`, `src/ledger-store.ts`, `src/config.ts`): detects spilled file re-reads via `exec.arguments` (Windows & POSIX paths), automatically relaxes per-tool inline cap in 0.5x steps (up to 2x) when re-read rate exceeds `adaptiveSpillReReadRate` (default `0.3`), and surfaces spill re-read quality health in `/token-guard status` and BI reports.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added

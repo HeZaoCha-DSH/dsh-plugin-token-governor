@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildBiReport, estimateCostUsd, renderBiCsv, renderBiHtml, DEFAULT_PRICING } from '../../src/bi.js'
+import { buildBiReport, estimateCostUsd, renderBiCsv, renderBiHtml, scanSessionLogs, DEFAULT_PRICING } from '../../src/bi.js'
+import { createLineAccumulator, parseMultiFrameZstd, parseSessionFileUncached } from '../../src/bi-scanner.js'
 import { PersistentLedgerStore } from '../../src/ledger-store.js'
 import { TelemetryLedger } from '../../src/telemetry.js'
 
@@ -263,5 +264,140 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(fallbackRow?.isSubagent).toBe(true)
     const dupRow = report.topSessions.find((r) => r.sessionId === 'dup-sess')
     expect(dupRow?.calls).toBe(2)
+  })
+
+  it('aborts ZSTD decompression bombs by output cap and expansion ratio, and persists disk scan cache', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-bi-bomb-'))
+    tempDirs.push(dir)
+
+    // 1. ZSTD bomb: 1 MiB of repeated 'A' compresses to ~50 bytes (>20,000x ratio)
+    const bombBuf = zstdCompressSync(Buffer.alloc(1024 * 1024, 0x41))
+    const acc1 = createLineAccumulator()
+    const capRes = parseMultiFrameZstd(bombBuf, acc1, { maxDecompressedBytes: 65_536 })
+    expect(capRes.abortedByLimit).toBe(true)
+    expect(capRes.ok).toBe(false)
+
+    // 2. Ratio-guard trigger: decompresses under maxDecompressedBytes but exceeds maxExpansionRatio past floor
+    const acc2 = createLineAccumulator()
+    const ratioRes = parseMultiFrameZstd(bombBuf, acc2, {
+      maxDecompressedBytes: 2 * 1024 * 1024,
+      maxExpansionRatio: 50,
+      ratioCheckFloorBytes: 4096,
+    })
+    expect(ratioRes.abortedByLimit).toBe(true)
+
+    // 2b. Repeated ZSTD magic bytes O(N^2) CPU DoS guard
+    const repeatedMagic = Buffer.concat(Array.from({ length: 120 }, () => Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00])))
+    const acc3 = createLineAccumulator()
+    const dosRes = parseMultiFrameZstd(repeatedMagic, acc3)
+    expect(dosRes.abortedByLimit).toBe(true)
+
+    // 3. Persistent disk scan cache writes and reloads cleanly across calls
+    const bombFile = join(dir, 'bomb.jsonl.zstd')
+    const validFile = join(dir, 'valid.jsonl.zstd')
+    await writeFile(bombFile, bombBuf)
+    await writeFile(
+      validFile,
+      zstdCompressSync(
+        Buffer.from(
+          [
+            JSON.stringify({ id: 'cache-s1', createdAt: Date.parse('2026-12-19T00:00:00Z') }),
+            JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 500, outputTokens: 100 } } }),
+          ].join('\n'),
+        ),
+      ),
+    )
+    const cacheFile = join(dir, 'scan-cache.json')
+    const first = await scanSessionLogs(dir, 100, {
+      scanCachePath: cacheFile,
+      zstdLimits: { maxDecompressedBytes: 65_536 },
+    })
+    expect(first.scannedFiles).toBe(2)
+    expect(first.skippedFiles).toBe(1) // bomb rejected, valid kept
+    expect(first.sessions.has('cache-s1')).toBe(true)
+
+    // Reload from disk cache on a second call
+    const second = await scanSessionLogs(dir, 100, { scanCachePath: cacheFile })
+    expect(second.sessions.get('cache-s1')?.calls).toBe(1)
+
+    // Missing plain .jsonl candidate exercises stream error handler safely
+    const missing = await parseSessionFileUncached({ path: join(dir, 'does-not-exist.jsonl'), mtimeMs: 1, size: 10 })
+    expect(missing).toBeNull()
+
+    // Parallel worker_threads pool test (>= 24 uncached files) + fresh disk cache reload
+    const workerDir = await mkdtemp(join(tmpdir(), 'dsh-bi-workers-'))
+    tempDirs.push(workerDir)
+    const sampleBuf = zstdCompressSync(
+      Buffer.from(
+        [
+          JSON.stringify({ id: 'w-base', createdAt: Date.parse('2026-12-19T00:00:00Z') }),
+          JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 20 } } }),
+        ].join('\n'),
+      ),
+    )
+    await Promise.all(
+      Array.from({ length: 26 }, (_, i) => {
+        const content =
+          i === 0
+            ? sampleBuf
+            : zstdCompressSync(
+                Buffer.from(
+                  [
+                    JSON.stringify({ id: `w-sess-${i}`, createdAt: Date.parse('2026-12-19T00:00:00Z') }),
+                    JSON.stringify({ type: 'assistant/message', data: { usage: { inputTokens: 100 + i, outputTokens: 20 } } }),
+                  ].join('\n'),
+                ),
+              )
+        return writeFile(join(workerDir, `s-${i}.jsonl.zstd`), content)
+      }),
+    )
+    const workerCache = join(workerDir, 'worker-cache.json')
+    const parallelRes = await scanSessionLogs(workerDir, 100, { scanCachePath: workerCache })
+    expect(parallelRes.scannedFiles).toBe(26)
+    expect(parallelRes.sessions.size).toBe(26)
+
+    // Corrupt disk cache file is ignored cleanly and overwritten on next scan
+    const corruptCache = join(workerDir, 'corrupt-cache.json')
+    await writeFile(corruptCache, '{not-valid-json', 'utf8')
+    const afterCorrupt = await scanSessionLogs(workerDir, 100, { scanCachePath: corruptCache })
+    expect(afterCorrupt.sessions.size).toBe(26)
+
+    // Wrong-version disk cache JSON is ignored cleanly
+    const oldVerCache = join(workerDir, 'oldver-cache.json')
+    await writeFile(oldVerCache, JSON.stringify({ v: 99, entries: {} }), 'utf8')
+    const afterOldVer = await scanSessionLogs(workerDir, 100, { scanCachePath: oldVerCache })
+    expect(afterOldVer.sessions.size).toBe(26)
+
+    // Poisoned disk cache with __proto__ and invalid field types is safely validated & sanitized
+    const poisonedCache = join(workerDir, 'poisoned-cache.json')
+    await writeFile(
+      poisonedCache,
+      JSON.stringify({
+        v: 1,
+        entries: {
+          __proto__: { polluted: true },
+          'bad-type': 'not-an-object',
+          'bad-id': { sessionId: '', workspace: '', isSubagent: false },
+          'bad-num': { sessionId: 'x', workspace: '', isSubagent: false, calls: -5 },
+          'valid-null': null,
+          'valid-row': {
+            sessionId: 'hydrated-s',
+            timestampMs: 1,
+            workspace: '/w',
+            isSubagent: false,
+            calls: 1,
+            inputTokens: 10,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            outputTokens: 5,
+            totalTokens: 15,
+            peakPromptTokens: 10,
+          },
+        },
+      }),
+      'utf8',
+    )
+    const afterPoison = await scanSessionLogs(workerDir, 100, { scanCachePath: poisonedCache })
+    expect(afterPoison.sessions.size).toBe(26)
   })
 })

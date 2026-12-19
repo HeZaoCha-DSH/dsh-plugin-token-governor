@@ -48,6 +48,8 @@ export interface Config {
   pricingOutputPerM: number
   /** USD to CNY exchange rate used in dual-currency BI reports. */
   usdToCnyRate: number
+  /** Spill re-read ratio threshold above which per-tool inline cap auto-relaxes (0 disables). */
+  adaptiveSpillReReadRate: number
 }
 
 export const DEFAULT_EXEMPT_TOOLS = ['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
@@ -75,6 +77,7 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   pricingCacheReadPerM: Schema.number().min(0).default(0.028).description('BI 成本估算参考单价：每百万命中缓存输入 Token（USD）。'),
   pricingOutputPerM: Schema.number().min(0).default(0.42).description('BI 成本估算参考单价：每百万输出 Token（USD）。'),
   usdToCnyRate: Schema.number().min(0.1).default(7.2).description('BI 报表双币种换算汇率（USD → CNY）。'),
+  adaptiveSpillReReadRate: Schema.number().min(0).max(1).default(0.3).description('落盘回读率自适应阈值：某工具截断落盘后被模型回读比例超过该值（默认 0.3 即 30%）时自动放宽该工具内联上限（0 为关闭）。'),
 }) as unknown as Schema<Partial<Config>, Config>
 
 /** Fail fast at plugin mount when cross-field budget relationships are contradictory. */

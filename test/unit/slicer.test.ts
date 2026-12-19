@@ -240,4 +240,33 @@ describe('Unicode code-point slicer & spill integration', () => {
     expect(aborted.changed).toBe(true)
     expect(spySpill.saveText).not.toHaveBeenCalled()
   })
+
+  it('preserves high-signal semantic diagnostic anchors and exact line numbers from omitted middle', async () => {
+    const filler = Array.from({ length: 120 }, (_, i) => `ok line ${i + 1} ${'x'.repeat(25)}`).join('\n')
+    const diagBlock = [
+      'FAIL test/auth.spec.ts',
+      'AssertionError: expected 200 to be 401',
+      '    at verifyToken (src/auth.ts:42:11)',
+      'diff --git a/src/auth.ts b/src/auth.ts',
+      '@@ -40,5 +40,7 @@ export function verifyToken',
+    ].join('\n')
+    const payload = `${'H'.repeat(200)}\n${filler}\n${diagBlock}\n${filler}\n${'T'.repeat(200)}`
+
+    const out = await sliceToolResultContent([{ type: 'text', text: payload }], {
+      maxChars: 1500,
+      headChars: 220,
+      tailChars: 220,
+      toolName: 'vitest',
+      callId: 'c-sem',
+    })
+    expect(out.changed).toBe(true)
+    expect(out.charsSaved).toBeGreaterThan(2000)
+    const text = (out.content[0] as { type: 'text'; text: string }).text
+    expect(text).toContain('Key diagnostics preserved from omitted middle:')
+    expect(text).toContain('FAIL test/auth.spec.ts')
+    expect(text).toContain('AssertionError: expected 200 to be 401')
+    expect(text).toContain('at verifyToken (src/auth.ts:42:11)')
+    expect(text).toContain('diff --git a/src/auth.ts b/src/auth.ts')
+    expect(text).toMatch(/\[L\d+\] FAIL test\/auth\.spec\.ts/u)
+  })
 })

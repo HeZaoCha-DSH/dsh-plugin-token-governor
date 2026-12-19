@@ -911,4 +911,91 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     await noLedgerFork.inertia
     await noLedgerFork.dispose()
   })
+
+  it('tracks spill re-reads and automatically relaxes per-tool inline cap when re-read rate exceeds threshold', async () => {
+    let spillSeq = 0
+    const saveText = vi.fn(async (input: { suggestedName: string; content: string }) => {
+      spillSeq += 1
+      return {
+        locator: `/tmp/dsh-spill/spill-${spillSeq}-${input.suggestedName}`,
+        bytes: input.content.length,
+        retrievalHint: 'Use read tool with offset/limit',
+      }
+    })
+    const { ctx, registeredCommands, warnings } = createMockHost({
+      spillStore: { saveText },
+    })
+
+    const fork = ctx.plugin(governorPlugin, {
+      maxToolResultChars: 1000,
+      toolResultHeadChars: 300,
+      toolResultTailChars: 200,
+      adaptiveSpillReReadRate: 0.3,
+      ledgerPath: 'off',
+    })
+    await fork.inertia
+
+    const agent = makeAgent('sess-adaptive')
+    const signal = new AbortController().signal
+
+    const runExec = async (size: number) =>
+      ctx.waterfall(
+        'tools/post-execute',
+        { name: 'exec', callId: `c-${size}`, agent, signal } as unknown as ToolExecution,
+        { content: [{ type: 'text', text: 'X'.repeat(size) }] } as unknown as ToolExecutionResult,
+        async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+      )
+
+    // 3 oversized exec outputs -> all 3 spill
+    await runExec(1200)
+    await runExec(1200)
+    await runExec(1200)
+    expect(saveText).toHaveBeenCalledTimes(3)
+
+    // Non-matching / empty / non-string args paths before re-reading spills
+    for (const badArgs of [undefined, { path: '/other/file.txt', count: 42 }, 123]) {
+      await ctx.waterfall(
+        'tools/post-execute',
+        { name: 'read', callId: 'r-none', agent, signal, arguments: badArgs } as unknown as ToolExecution,
+        { content: [{ type: 'text', text: 'ok' }] } as unknown as ToolExecutionResult,
+        async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+      )
+    }
+
+    // Model calls exempt 'read' tool using real DSH `arguments` field (including Windows backslashes)
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'r-1', agent, signal, arguments: { path: '\\tmp\\dsh-spill\\spill-1-exec-result.txt' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: 'chunk' }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'r-2', agent, signal, arguments: 'spill-2-exec-result.txt' } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: 'chunk' }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+
+    expect(warnings.some((w) => w.includes('auto-relaxed inline cap to 1500'))).toBe(true)
+
+    // 4th exec output of 1300 chars (> original 1000, < relaxed 1500) is NO LONGER sliced!
+    const fourth = await runExec(1300)
+    expect(fourth.kind).toBe('accept')
+    expect((fourth as { content?: unknown }).content).toBeUndefined()
+    expect(saveText).toHaveBeenCalledTimes(3)
+
+    // /token-guard status reflects quality health metrics (window reset prevents double-jump on same batch)
+    const status = await registeredCommands.get('token-guard')!.handler({
+      commandId: 'cmd-adapt' as CommandInvocation['commandId'],
+      agent,
+      rawInput: 'status',
+      attachments: [],
+      signal,
+    })
+    expect(status.kind).toBe('success')
+    expect((status as { text: string }).text).toContain('2/3 spill re-read(s) (66.7%)')
+    expect((status as { text: string }).text).toContain('1 adaptive threshold relaxation(s)')
+
+    await fork.dispose()
+  })
 })

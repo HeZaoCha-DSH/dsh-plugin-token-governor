@@ -1,24 +1,38 @@
-import { createReadStream } from 'node:fs'
-import { lstat, readdir, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { createInterface } from 'node:readline'
-import { zstdDecompressSync } from 'node:zlib'
+import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { availableParallelism } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
+import {
+  parseSessionFileUncached,
+  type CandidateFile,
+  type ScannedLogSummary,
+  type ScanWorkerInput,
+  type ScanWorkerOutputItem,
+  type ZstdSafetyLimits,
+} from './bi-scanner.js'
 import {
   readLedgerRecords,
   resolveDefaultLedgerPath,
+  resolveDefaultScanCachePath,
   resolveDefaultSessionsDir,
   toLedgerRecord,
   type LedgerRecord,
 } from './ledger-store.js'
 import { CHARS_PER_TOKEN_ESTIMATE, type SessionStats } from './telemetry.js'
 
-const ZSTD_MAGIC_BUF = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const MAX_SCAN_DEPTH = 4
 const SCAN_CONCURRENCY = 8
-/** Cap individual compressed log read at 128 MiB to keep heap bounded. */
-const MAX_ZSTD_FILE_BYTES = 128 * 1024 * 1024
+/** Minimum uncached file count before spawning worker_threads pool (amortizes thread startup). */
+const WORKER_MIN_UNCACHED_FILES = 24
+/** Cap worker_threads pool at 4 on POSIX; use 1 dedicated off-main-thread worker on win32 to avoid heap-lock contention across small zstd frames. */
+const MAX_SCAN_WORKERS = 4
+const WORKER_BATCH_TIMEOUT_MS = 180_000
 /** Bounded LRU cache for immutable historical session log summaries keyed by path+mtime+size. */
-const MAX_SCAN_CACHE_ENTRIES = 4096
+const MAX_SCAN_CACHE_ENTRIES = 8192
+const FORBIDDEN_CACHE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 export interface PricingConfig {
   readonly uncachedInputPerM: number
@@ -60,6 +74,9 @@ export interface BiSessionRow {
   readonly compoundedTokensSaved: number
   readonly effortAdjustments: number
   readonly runawayHalts: number
+  readonly spilledResults: number
+  readonly spillReReads: number
+  readonly adaptiveRelaxations: number
   readonly estCostUsd: number
   readonly estCostCny: number
 }
@@ -83,6 +100,10 @@ export interface GroupMetrics {
   readonly compoundedTokensSaved: number
   readonly estSavedUsd: number
   readonly estSavedCny: number
+  readonly spilledResults: number
+  readonly spillReReads: number
+  readonly spillReReadRate: number
+  readonly adaptiveRelaxations: number
 }
 
 export interface BiComparison {
@@ -134,37 +155,20 @@ export interface BiReport {
 export interface BuildBiReportOptions {
   sessionsDir?: string | undefined
   ledgerPath?: string | null | undefined
+  scanCachePath?: string | null | undefined
   liveSnapshots?: readonly SessionStats[] | undefined
   since?: string | number | undefined
   pricing?: Partial<PricingConfig> | undefined
   maxFiles?: number | undefined
+  zstdLimits?: ZstdSafetyLimits | undefined
 }
 
 export interface RenderBiHtmlOptions {
   readonly scriptNonce?: string | undefined
 }
 
-interface ScannedLogSummary {
-  sessionId: string
-  timestampMs: number
-  workspace: string
-  isSubagent: boolean
-  calls: number
-  inputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  totalTokens: number
-  peakPromptTokens: number
-}
-
-interface CandidateFile {
-  readonly path: string
-  readonly mtimeMs: number
-  readonly size: number
-}
-
 const scanSummaryCache = new Map<string, ScannedLogSummary | null>()
+const loadedDiskCaches = new Set<string>()
 
 function cacheGet(key: string): ScannedLogSummary | null | undefined {
   if (!scanSummaryCache.has(key)) return undefined
@@ -182,8 +186,82 @@ function cacheSet(key: string, value: ScannedLogSummary | null): void {
   scanSummaryCache.set(key, value)
 }
 
-function safePos(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
+function validateCachedSummary(val: unknown): ScannedLogSummary | null | undefined {
+  if (val === null) return null
+  if (typeof val !== 'object' || Array.isArray(val)) return undefined
+  const o = val as Record<string, unknown>
+  if (typeof o.sessionId !== 'string' || o.sessionId.length === 0 || o.sessionId.length > 256) return undefined
+  if (typeof o.workspace !== 'string' || o.workspace.length > 1024) return undefined
+  if (typeof o.isSubagent !== 'boolean') return undefined
+  const numKeys = [
+    'timestampMs',
+    'calls',
+    'inputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'outputTokens',
+    'totalTokens',
+    'peakPromptTokens',
+  ] as const
+  for (const k of numKeys) {
+    const n = o[k]
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return undefined
+  }
+  return {
+    sessionId: o.sessionId,
+    timestampMs: o.timestampMs as number,
+    workspace: o.workspace,
+    isSubagent: o.isSubagent,
+    calls: o.calls as number,
+    inputTokens: o.inputTokens as number,
+    cacheReadTokens: o.cacheReadTokens as number,
+    cacheWriteTokens: o.cacheWriteTokens as number,
+    outputTokens: o.outputTokens as number,
+    totalTokens: o.totalTokens as number,
+    peakPromptTokens: o.peakPromptTokens as number,
+  }
+}
+
+async function loadDiskScanCache(cachePath: string): Promise<void> {
+  if (loadedDiskCaches.has(cachePath)) return
+  loadedDiskCaches.add(cachePath)
+  try {
+    const st = await lstat(cachePath)
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 32 * 1024 * 1024) return
+    const raw = JSON.parse(await readFile(cachePath, 'utf8')) as {
+      v?: unknown
+      entries?: unknown
+    }
+    if (raw?.v !== 1 || raw.entries === null || typeof raw.entries !== 'object' || Array.isArray(raw.entries)) return
+    for (const [k, v] of Object.entries(raw.entries as Record<string, unknown>)) {
+      if (FORBIDDEN_CACHE_KEYS.has(k) || scanSummaryCache.has(k)) continue
+      const validated = validateCachedSummary(v)
+      if (validated !== undefined) cacheSet(k, validated)
+    }
+  } catch {
+    // Ignore missing or corrupt disk cache; will be rebuilt cleanly.
+  }
+}
+
+async function saveDiskScanCache(cachePath: string): Promise<void> {
+  const tmpPath = `${cachePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    try {
+      const st = await lstat(cachePath)
+      if (st.isSymbolicLink()) return
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return
+    }
+    await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 })
+    const entries = Object.create(null) as Record<string, ScannedLogSummary | null>
+    for (const [k, v] of scanSummaryCache.entries()) {
+      if (!FORBIDDEN_CACHE_KEYS.has(k)) entries[k] = v
+    }
+    await writeFile(tmpPath, JSON.stringify({ v: 1, entries }), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    await rename(tmpPath, cachePath)
+  } catch {
+    await unlink(tmpPath).catch(() => undefined)
+  }
 }
 
 export function estimateCostUsd(
@@ -217,16 +295,6 @@ function pctDelta(before: number, after: number): number | null {
   return Number((((after - before) / before) * 100).toFixed(2))
 }
 
-function fallbackSessionIdFromPath(filePath: string): string {
-  const parts = filePath.split(/[\\/]/u).filter(Boolean)
-  const file = parts[parts.length - 1] ?? 'unknown'
-  const parent = parts[parts.length - 2]
-  if (parent !== undefined && /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/u.test(file)) {
-    return `${parent}/${file}`
-  }
-  return file
-}
-
 async function collectCandidateFiles(dir: string, depth: number, out: CandidateFile[]): Promise<void> {
   if (depth > MAX_SCAN_DEPTH) return
   let entries
@@ -253,218 +321,83 @@ async function collectCandidateFiles(dir: string, depth: number, out: CandidateF
   }
 }
 
-interface LineAccumulator {
-  sessionId: string
-  timestampMs: number
-  workspace: string
-  isSubagent: boolean
-  calls: number
-  inputTokens: number
-  cacheReadTokens: number
-  cacheWriteTokens: number
-  outputTokens: number
-  totalTokens: number
-  peakPromptTokens: number
-  lineNo: number
-}
-
-function createAccumulator(): LineAccumulator {
-  return {
-    sessionId: '',
-    timestampMs: 0,
-    workspace: '',
-    isSubagent: false,
-    calls: 0,
-    inputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    peakPromptTokens: 0,
-    lineNo: 0,
-  }
-}
-
-function ingestJsonlLine(acc: LineAccumulator, line: string): void {
-  if (line.length === 0) return
-  acc.lineNo += 1
-  if (acc.lineNo === 1) {
-    try {
-      const hdr = JSON.parse(line) as Record<string, unknown>
-      if (typeof hdr.id === 'string') acc.sessionId = hdr.id
-      if (typeof hdr.createdAt === 'number' && Number.isFinite(hdr.createdAt)) acc.timestampMs = hdr.createdAt
-      if (typeof hdr.cwd === 'string') acc.workspace = hdr.cwd
-      if (hdr.origin === 'subagent' || (typeof hdr.delegationDepth === 'number' && hdr.delegationDepth > 0)) {
-        acc.isSubagent = true
-      }
-    } catch {
-      // Malformed header line; continue scanning for usage events.
+/* v8 ignore start */
+async function runWorkerBatch(
+  workerUrl: URL,
+  candidates: readonly CandidateFile[],
+  activeWorkers: Set<Worker>,
+  limits?: ZstdSafetyLimits,
+): Promise<ScanWorkerOutputItem[]> {
+  return new Promise<ScanWorkerOutputItem[]>((resolvePromise, rejectPromise) => {
+    const workerData: ScanWorkerInput = { candidates, limits }
+    const worker = new Worker(workerUrl, { workerData })
+    activeWorkers.add(worker)
+    let settled = false
+    const timer = setTimeout(() => {
+      finish(new Error(`bi-scanner worker timed out after ${WORKER_BATCH_TIMEOUT_MS}ms`))
+    }, WORKER_BATCH_TIMEOUT_MS)
+    timer.unref()
+    const finish = (err: Error | null, value?: ScanWorkerOutputItem[]): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      activeWorkers.delete(worker)
+      void worker.terminate().catch(() => undefined)
+      if (err !== null) rejectPromise(err)
+      else resolvePromise(value ?? [])
     }
-    return
-  }
-
-  // Fast substring pre-filter skips 95%+ of lines (tool outputs, stream chunks) without JSON.parse.
-  if (!line.includes('"assistant/message"') || !line.includes('"usage"')) return
-
-  try {
-    const ev = JSON.parse(line) as {
-      type?: string
-      time?: number
-      data?: { usage?: Record<string, unknown> }
-    }
-    if (ev.type !== 'assistant/message') return
-    const u = ev.data?.usage
-    if (u === undefined || u === null || typeof u !== 'object') return
-
-    if (acc.timestampMs === 0 && typeof ev.time === 'number' && Number.isFinite(ev.time)) {
-      acc.timestampMs = ev.time
-    }
-
-    const cr = safePos(u.cacheReadTokens ?? u.cachedInputTokens)
-    const cw = safePos(u.cacheWriteTokens)
-    const out = safePos(u.outputTokens ?? u.completionTokens)
-    const uncachedIn =
-      u.inputTokens !== undefined
-        ? safePos(u.inputTokens)
-        : Math.max(0, safePos(u.promptTokens) - cr - cw)
-    const stepPrompt = uncachedIn + cr + cw
-    const tot = u.totalTokens !== undefined ? safePos(u.totalTokens) : stepPrompt + out
-
-    acc.calls += 1
-    acc.inputTokens += uncachedIn
-    acc.cacheReadTokens += cr
-    acc.cacheWriteTokens += cw
-    acc.outputTokens += out
-    acc.totalTokens += tot
-    if (stepPrompt > acc.peakPromptTokens) acc.peakPromptTokens = stepPrompt
-  } catch {
-    // Ignore truncated JSON line.
-  }
-}
-
-/**
- * Decode concatenated multi-frame ZSTD buffers (RFC 8878) cleanly in native Node:
- * Node's built-in `zstdDecompressSync` / `createZstdDecompress` stops after frame 1,
- * whereas DSH v4 session logs append one zstd frame per flush (up to hundreds of frames).
- */
-function parseMultiFrameZstd(buf: Buffer, acc: LineAccumulator): boolean {
-  const offsets: number[] = []
-  let pos = 0
-  while (pos < buf.length) {
-    const hit = buf.indexOf(ZSTD_MAGIC_BUF, pos)
-    if (hit < 0) break
-    offsets.push(hit)
-    pos = hit + 4
-  }
-  if (offsets.length === 0) return false
-
-  let carry = ''
-  let decodedAnyFrame = false
-  let i = 0
-  while (i < offsets.length) {
-    const start = offsets[i]!
-    let decoded: Buffer | undefined
-    let nextIdx = i + 1
-    // Coalesce across rare false-magic hits inside compressed payloads until decompression succeeds.
-    for (let endIdx = i + 1; endIdx <= offsets.length; endIdx += 1) {
-      const end = endIdx < offsets.length ? offsets[endIdx]! : buf.length
-      try {
-        decoded = zstdDecompressSync(buf.subarray(start, end))
-        nextIdx = endIdx
-        break
-      } catch {
-        // Try extending to the next candidate magic boundary.
-      }
-    }
-    if (decoded === undefined) {
-      i += 1
-      continue
-    }
-    decodedAnyFrame = true
-    const chunk = carry + decoded.toString('utf8')
-    const lines = chunk.split(/\r?\n/u)
-    carry = lines.pop() ?? ''
-    for (const line of lines) ingestJsonlLine(acc, line)
-    i = nextIdx
-  }
-  if (carry.length > 0) ingestJsonlLine(acc, carry)
-  return decodedAnyFrame
-}
-
-async function parseSingleSessionFile(candidate: CandidateFile): Promise<ScannedLogSummary | null> {
-  const cacheKey = `${candidate.path}:${candidate.mtimeMs}:${candidate.size}`
-  const cached = cacheGet(cacheKey)
-  if (cached !== undefined) return cached
-
-  const acc = createAccumulator()
-
-  if (candidate.path.endsWith('.zstd')) {
-    if (candidate.size === 0 || candidate.size > MAX_ZSTD_FILE_BYTES) {
-      cacheSet(cacheKey, null)
-      return null
-    }
-    let buf: Buffer
-    try {
-      buf = await readFile(candidate.path)
-    } catch {
-      return null
-    }
-    const isZstd = buf.length >= 4 && buf.subarray(0, 4).equals(ZSTD_MAGIC_BUF)
-    if (isZstd) {
-      const ok = parseMultiFrameZstd(buf, acc)
-      if (!ok && acc.calls === 0) {
-        cacheSet(cacheKey, null)
-        return null
-      }
-    } else {
-      for (const line of buf.toString('utf8').split(/\r?\n/u)) {
-        ingestJsonlLine(acc, line)
-      }
-    }
-  } else {
-    const fileStream = createReadStream(candidate.path, { encoding: 'utf8' })
-    fileStream.on('error', () => {
-      fileStream.destroy()
+    worker.once('message', (items: ScanWorkerOutputItem[]) => finish(null, items))
+    worker.once('error', (err) => finish(err instanceof Error ? err : new Error(String(err))))
+    worker.once('exit', (code) => {
+      if (!settled) finish(new Error(`bi-scanner worker exited prematurely with code ${code}`))
     })
-    const rl = createInterface({ input: fileStream, crlfDelay: Infinity })
-    try {
-      for await (const line of rl) {
-        ingestJsonlLine(acc, line)
-      }
-    } catch {
-      // Fall through with any lines parsed prior to read error.
-    } finally {
-      rl.close()
-      fileStream.destroy()
+  })
+}
+/* v8 ignore stop */
+
+async function parseUncachedInProcess(
+  uncached: readonly CandidateFile[],
+  limits?: ZstdSafetyLimits,
+): Promise<ScanWorkerOutputItem[]> {
+  const results: ScanWorkerOutputItem[] = []
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    while (cursor < uncached.length) {
+      const idx = cursor
+      cursor += 1
+      const c = uncached[idx]!
+      const summary = await parseSessionFileUncached(c, limits)
+      results.push({ key: `${c.path}:${c.mtimeMs}:${c.size}`, summary })
     }
   }
+  const pool = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, uncached.length)) }, () => worker())
+  await Promise.all(pool)
+  return results
+}
 
-  if (acc.calls === 0) {
-    cacheSet(cacheKey, null)
-    return null
+function resolveCompiledScannerWorkerUrl(): URL | null {
+  try {
+    const url = new URL('./bi-scanner.js', import.meta.url)
+    const fsPath = fileURLToPath(url)
+    if (fsPath.endsWith('.js') && existsSync(fsPath)) return url
+  } catch {
+    // Fall back to in-process pool when running uncompiled TS sources.
   }
-
-  const summary: ScannedLogSummary = {
-    sessionId: acc.sessionId || fallbackSessionIdFromPath(candidate.path),
-    timestampMs: acc.timestampMs,
-    workspace: acc.workspace,
-    isSubagent: acc.isSubagent,
-    calls: acc.calls,
-    inputTokens: acc.inputTokens,
-    cacheReadTokens: acc.cacheReadTokens,
-    cacheWriteTokens: acc.cacheWriteTokens,
-    outputTokens: acc.outputTokens,
-    totalTokens: acc.totalTokens,
-    peakPromptTokens: acc.peakPromptTokens,
-  }
-  cacheSet(cacheKey, summary)
-  return summary
+  return null
 }
 
 export async function scanSessionLogs(
   sessionsDir: string,
   maxFiles = 5000,
+  options: { readonly scanCachePath?: string | null | undefined; readonly zstdLimits?: ZstdSafetyLimits | undefined } = {},
 ): Promise<{ sessions: Map<string, ScannedLogSummary>; scannedFiles: number; skippedFiles: number }> {
+  const useCache = options.zstdLimits === undefined
+  const cachePath =
+    !useCache ? null : options.scanCachePath === undefined ? resolveDefaultScanCachePath() : options.scanCachePath
+  if (cachePath !== null && cachePath.length > 0) {
+    await loadDiskScanCache(cachePath)
+  }
+
   const allCandidates: CandidateFile[] = []
   await collectCandidateFiles(sessionsDir, 0, allCandidates)
 
@@ -472,28 +405,78 @@ export async function scanSessionLogs(
   allCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
   const candidates = allCandidates.slice(0, Math.max(1, maxFiles))
 
-  const sessions = new Map<string, ScannedLogSummary>()
-  let skippedFiles = 0
-  let cursor = 0
-
-  const worker = async (): Promise<void> => {
-    while (cursor < candidates.length) {
-      const idx = cursor
-      cursor += 1
-      const summary = await parseSingleSessionFile(candidates[idx]!)
-      if (summary === null) {
-        skippedFiles += 1
-        continue
-      }
-      const existing = sessions.get(summary.sessionId)
-      if (existing === undefined || summary.calls > existing.calls) {
-        sessions.set(summary.sessionId, summary)
-      }
+  const uncached: CandidateFile[] = []
+  for (const c of candidates) {
+    const key = `${c.path}:${c.mtimeMs}:${c.size}`
+    if (!useCache || cacheGet(key) === undefined) {
+      uncached.push(c)
     }
   }
 
-  const workers = Array.from({ length: Math.min(SCAN_CONCURRENCY, Math.max(1, candidates.length)) }, () => worker())
-  await Promise.all(workers)
+  const ephemeralResults = new Map<string, ScannedLogSummary | null>()
+  if (uncached.length > 0) {
+    let parsedItems: ScanWorkerOutputItem[] | undefined
+    const workerUrl = uncached.length >= WORKER_MIN_UNCACHED_FILES ? resolveCompiledScannerWorkerUrl() : null
+    /* v8 ignore start */
+    if (workerUrl !== null) {
+      const workerCount =
+        process.platform === 'win32'
+          ? 1
+          : Math.min(MAX_SCAN_WORKERS, Math.max(1, availableParallelism() - 1), Math.ceil(uncached.length / 8))
+      // LPT bin-packing by descending file size balances giant multi-MB logs evenly across workers.
+      const bySizeDesc = [...uncached].sort((a, b) => b.size - a.size)
+      const chunks: CandidateFile[][] = Array.from({ length: workerCount }, () => [])
+      const chunkBytes = Array.from({ length: workerCount }, () => 0)
+      for (const item of bySizeDesc) {
+        let minIdx = 0
+        for (let j = 1; j < workerCount; j += 1) {
+          if (chunkBytes[j]! < chunkBytes[minIdx]!) minIdx = j
+        }
+        chunks[minIdx]!.push(item)
+        chunkBytes[minIdx]! += item.size
+      }
+      const activeWorkers = new Set<Worker>()
+      try {
+        const batches = await Promise.all(
+          chunks
+            .filter((ch) => ch.length > 0)
+            .map((ch) => runWorkerBatch(workerUrl, ch, activeWorkers, options.zstdLimits)),
+        )
+        parsedItems = batches.flat()
+      } catch {
+        parsedItems = undefined
+      } finally {
+        await Promise.all(Array.from(activeWorkers, (w) => w.terminate().catch(() => undefined)))
+        activeWorkers.clear()
+      }
+    }
+    /* v8 ignore stop */
+    if (parsedItems === undefined) {
+      parsedItems = await parseUncachedInProcess(uncached, options.zstdLimits)
+    }
+    for (const item of parsedItems) {
+      if (useCache) cacheSet(item.key, item.summary)
+      else ephemeralResults.set(item.key, item.summary)
+    }
+    if (cachePath !== null && cachePath.length > 0) {
+      await saveDiskScanCache(cachePath)
+    }
+  }
+
+  const sessions = new Map<string, ScannedLogSummary>()
+  let skippedFiles = 0
+  for (const c of candidates) {
+    const key = `${c.path}:${c.mtimeMs}:${c.size}`
+    const summary = (useCache ? cacheGet(key) : ephemeralResults.get(key)) ?? null
+    if (summary === null) {
+      skippedFiles += 1
+      continue
+    }
+    const existing = sessions.get(summary.sessionId)
+    if (existing === undefined || summary.calls > existing.calls) {
+      sessions.set(summary.sessionId, summary)
+    }
+  }
 
   return { sessions, scannedFiles: candidates.length, skippedFiles }
 }
@@ -510,6 +493,9 @@ function summarizeGroup(rows: readonly BiSessionRow[], pricing: PricingConfig): 
   let totalTokens = 0
   let compoundedTokensSaved = 0
   let estCostUsd = 0
+  let spilledResults = 0
+  let spillReReads = 0
+  let adaptiveRelaxations = 0
   const peaks: number[] = []
 
   for (const r of rows) {
@@ -526,12 +512,16 @@ function summarizeGroup(rows: readonly BiSessionRow[], pricing: PricingConfig): 
     totalTokens += r.totalTokens
     compoundedTokensSaved += r.compoundedTokensSaved
     estCostUsd += r.estCostUsd
+    spilledResults += r.spilledResults
+    spillReReads += r.spillReReads
+    adaptiveRelaxations += r.adaptiveRelaxations
     peaks.push(r.peakPromptTokens)
   }
 
   peaks.sort((a, b) => a - b)
   const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
   const cacheHitRate = promptTotal > 0 ? Number(((cacheReadTokens / promptTotal) * 100).toFixed(2)) : 0
+  const spillReReadRate = spilledResults > 0 ? Number(((spillReReads / spilledResults) * 100).toFixed(2)) : 0
   const blendedPromptPricePerM = pricing.cacheReadPerM * 0.9 + pricing.uncachedInputPerM * 0.1
   const estSavedUsd = (compoundedTokensSaved * blendedPromptPricePerM) / 1_000_000
 
@@ -554,6 +544,10 @@ function summarizeGroup(rows: readonly BiSessionRow[], pricing: PricingConfig): 
     compoundedTokensSaved,
     estSavedUsd: Number(estSavedUsd.toFixed(4)),
     estSavedCny: Number((estSavedUsd * pricing.usdToCnyRate).toFixed(2)),
+    spilledResults,
+    spillReReads,
+    spillReReadRate,
+    adaptiveRelaxations,
   }
 }
 
@@ -570,7 +564,10 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
 
   const [{ sessions: scannedMap, scannedFiles, skippedFiles }, persistedMap] = await Promise.all([
     sessionsDir
-      ? scanSessionLogs(sessionsDir, options.maxFiles)
+      ? scanSessionLogs(sessionsDir, options.maxFiles, {
+          scanCachePath: options.scanCachePath,
+          zstdLimits: options.zstdLimits,
+        })
       : Promise.resolve({ sessions: new Map<string, ScannedLogSummary>(), scannedFiles: 0, skippedFiles: 0 }),
     ledgerPath ? readLedgerRecords(ledgerPath) : Promise.resolve(new Map<string, LedgerRecord>()),
   ])
@@ -651,6 +648,9 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
       compoundedTokensSaved: led?.compoundedTokensSaved ?? 0,
       effortAdjustments: led?.effortAdjustments ?? 0,
       runawayHalts: led?.runawayHalts ?? 0,
+      spilledResults: led?.spilledResults ?? 0,
+      spillReReads: led?.spillReReads ?? 0,
+      adaptiveRelaxations: led?.adaptiveRelaxations ?? 0,
       estCostUsd: Number(estCostUsd.toFixed(4)),
       estCostCny: Number((estCostUsd * pricing.usdToCnyRate).toFixed(2)),
     })
@@ -819,6 +819,9 @@ export function renderBiCsv(report: BiReport): string {
     'compounded_tokens_saved',
     'effort_adjustments',
     'runaway_halts',
+    'spilled_results',
+    'spill_rereads',
+    'adaptive_relaxations',
     'est_cost_usd',
     'est_cost_cny',
   ].join(',')
@@ -851,6 +854,9 @@ export function renderBiCsv(report: BiReport): string {
         r.compoundedTokensSaved,
         r.effortAdjustments,
         r.runawayHalts,
+        r.spilledResults,
+        r.spillReReads,
+        r.adaptiveRelaxations,
         r.estCostUsd,
         r.estCostCny,
       ]
@@ -1068,7 +1074,7 @@ th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none}
     <div class="card">
       <div class="kpi-label">Compounded Tokens Saved &amp; Est. Value</div>
       <div class="kpi-val">${escapeHtml(fmtCompact(report.savingsBreakdown.totalCompoundedTokens))}</div>
-      <div class="kpi-sub">Est. saved: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · Total spend: ¥${report.overall.estCostCny.toFixed(2)}</div>
+      <div class="kpi-sub">Est. saved: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · Spill re-read: ${report.after.spillReReadRate.toFixed(1)}% (${report.after.adaptiveRelaxations} auto-relaxed)</div>
     </div>
   </section>
 

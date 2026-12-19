@@ -41,6 +41,8 @@ export interface SessionStats {
   compoundedTokensSaved: number
   effortAdjustments: number
   runawayHalts: number
+  spillReReads: number
+  adaptiveRelaxations: number
 }
 
 export interface UsageLike {
@@ -104,6 +106,8 @@ function createEmptyStats(sessionId: string, now = Date.now()): SessionStats {
     compoundedTokensSaved: 0,
     effortAdjustments: 0,
     runawayHalts: 0,
+    spillReReads: 0,
+    adaptiveRelaxations: 0,
   }
 }
 
@@ -210,6 +214,18 @@ export class TelemetryLedger {
     s.updatedAt = Date.now()
   }
 
+  recordSpillReRead(sessionId: string): void {
+    const s = this.getOrCreate(sessionId)
+    s.spillReReads += 1
+    s.updatedAt = Date.now()
+  }
+
+  recordAdaptiveRelaxation(sessionId: string): void {
+    const s = this.getOrCreate(sessionId)
+    s.adaptiveRelaxations += 1
+    s.updatedAt = Date.now()
+  }
+
   recordAssistantUsage(
     sessionId: string,
     turn: number | undefined,
@@ -288,6 +304,8 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
   const cacheRate =
     stats.promptTokensTotal > 0 ? ((stats.cacheReadTokens / stats.promptTokensTotal) * 100).toFixed(1) : '0.0'
   const ceilingLabel = ceiling > 0 ? `${ceiling.toLocaleString('en-US')} tok` : 'disabled'
+  const reReadRate =
+    stats.spilledResults > 0 ? `${((stats.spillReReads / stats.spilledResults) * 100).toFixed(1)}%` : '0.0%'
   return [
     `[dsh-token-governor] Session ${sanitizeDisplayId(stats.sessionId)}`,
     `- Pressure       : ${surface.toLocaleString('en-US')} tok / ceiling ${ceilingLabel} (peak prompt ${stats.peakPromptTokens.toLocaleString('en-US')} tok)`,
@@ -295,5 +313,6 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
     `- Cumulative     : ${stats.totalTokens.toLocaleString('en-US')} total | ${stats.inputTokens.toLocaleString('en-US')} uncached in | ${stats.cacheReadTokens.toLocaleString('en-US')} cache read (${cacheRate}%) | ${stats.cacheWriteTokens.toLocaleString('en-US')} cache write | ${stats.outputTokens.toLocaleString('en-US')} out`,
     `- KV Cache Health: ${stats.cacheDrops} drop(s) (${stats.cacheDropTokensLost.toLocaleString('en-US')} cached tok lost, last cause: ${stats.lastCacheDropCause}), system prompt writes: ${stats.sysPromptCount}`,
     `- Savings        : ~${stats.compoundedTokensSaved.toLocaleString('en-US')} compounded tok saved | ${stats.slicedResults} oversized result(s) sliced (${stats.spilledResults} spilled, ${stats.charsSavedInline.toLocaleString('en-US')} inline chars) | ${stats.proactivePrunes} prune pass(es) (${stats.charsSavedPrune.toLocaleString('en-US')} chars) | ${stats.proactiveCompactions} compaction(s) (${stats.tokensCompacted.toLocaleString('en-US')} tok) | ${stats.effortAdjustments} reasoning cap(s)`,
+    `- Quality Health : ${stats.spillReReads}/${stats.spilledResults} spill re-read(s) (${reReadRate}) | ${stats.adaptiveRelaxations} adaptive threshold relaxation(s)`,
   ].join('\n')
 }

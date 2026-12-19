@@ -241,6 +241,83 @@ export function apply(ctx: Context, config: Config): void {
   const checkedCompactionGenerations = new WeakMap<Session, string>()
   const stepDownRestores = new WeakMap<Session, StepDownRestoreState>()
   const sessionAgents = new WeakMap<Session, Agent>()
+  const pendingSpills = new WeakMap<Session, Map<string, string>>()
+  const toolSpillHealth = new Map<string, { spills: number; reReads: number; scale: number }>()
+
+  const extractToolArgText = (exec: ToolExecution): string => {
+    const raw =
+      (exec as { arguments?: unknown; args?: unknown; input?: unknown }).arguments ??
+      (exec as { args?: unknown; input?: unknown }).args ??
+      (exec as { input?: unknown }).input
+    if (typeof raw === 'string') return raw.slice(0, 2048).replace(/\\/gu, '/')
+    if (raw === null || raw === undefined || typeof raw !== 'object') return ''
+    // Shallow-walk string properties up to 2 KiB without JSON.stringify'ing multi-MB file contents.
+    const parts: string[] = []
+    let used = 0
+    for (const val of Object.values(raw as Record<string, unknown>)) {
+      if (typeof val === 'string' && val.length > 0) {
+        const piece = val.slice(0, Math.min(512, 2048 - used))
+        parts.push(piece)
+        used += piece.length + 1
+        if (used >= 2048) break
+      }
+    }
+    return parts.join(' ').replace(/\\/gu, '/')
+  }
+
+  const recordToolSpill = (session: Session, toolName: string, locator: string): void => {
+    let map = pendingSpills.get(session)
+    if (map === undefined) {
+      map = new Map<string, string>()
+      pendingSpills.set(session, map)
+    }
+    if (map.size >= 64) map.delete(map.keys().next().value!)
+    map.set(locator.replace(/\\/gu, '/'), toolName)
+    let health = toolSpillHealth.get(toolName)
+    if (health === undefined) {
+      if (toolSpillHealth.size >= 64) toolSpillHealth.delete(toolSpillHealth.keys().next().value!)
+      health = { spills: 0, reReads: 0, scale: 1 }
+      toolSpillHealth.set(toolName, health)
+    }
+    health.spills += 1
+  }
+
+  const detectSpillReRead = (exec: ToolExecution): void => {
+    const session = exec.agent?.session
+    const map = session !== undefined ? pendingSpills.get(session) : undefined
+    if (session === undefined || map === undefined || map.size === 0) return
+    const argText = extractToolArgText(exec)
+    if (argText.length === 0) return
+
+    for (const [locator, origTool] of map.entries()) {
+      const base = locator.split('/').pop()!
+      if (argText.includes(locator) || (base.length >= 8 && argText.includes(base))) {
+        map.delete(locator)
+        ledger.recordSpillReRead(session.id)
+        const health = toolSpillHealth.get(origTool)
+        if (health === undefined) break
+        health.reReads += 1
+        const rate = health.reReads / Math.max(1, health.spills)
+        if (
+          config.adaptiveSpillReReadRate > 0 &&
+          health.spills >= 3 &&
+          rate > config.adaptiveSpillReReadRate &&
+          health.scale < 2
+        ) {
+          health.scale = Math.min(2, Number((health.scale + 0.5).toFixed(2)))
+          ledger.recordAdaptiveRelaxation(session.id)
+          logWarn(
+            ctx,
+            `dsh-token-governor: spill re-read rate for "${origTool}" reached ${(rate * 100).toFixed(0)}% (${health.reReads}/${health.spills}); auto-relaxed inline cap to ${Math.round(config.maxToolResultChars * health.scale)} chars`,
+          )
+          // Reset window after relaxing so the next step requires fresh evidence under the new cap.
+          health.spills = 0
+          health.reReads = 0
+        }
+        break
+      }
+    }
+  }
 
   const getTokenMeter = (): MinimalTokenMeter | undefined =>
     ctx.get?.('tokenMeter') as MinimalTokenMeter | undefined
@@ -266,8 +343,9 @@ export function apply(ctx: Context, config: Config): void {
     'tools/post-execute',
     async (exec: ToolExecution, result: Readonly<ToolExecutionResult>, next: () => Promise<PostToolDecision>) => {
       const decision = await next()
+      if (!config.enabled) return decision
+      detectSpillReRead(exec)
       if (
-        !config.enabled ||
         config.maxToolResultChars <= 0 ||
         exec.parent !== undefined ||
         exemptSet.has(exec.name)
@@ -280,11 +358,12 @@ export function apply(ctx: Context, config: Config): void {
 
       const sourceBlocks = decision.content ?? result.content
       const sessionId = exec.agent?.session.id
+      const scale = toolSpillHealth.get(exec.name)?.scale ?? 1
       try {
         const outcome = await sliceToolResultContent(sourceBlocks, {
-          maxChars: config.maxToolResultChars,
-          headChars: config.toolResultHeadChars,
-          tailChars: config.toolResultTailChars,
+          maxChars: Math.round(config.maxToolResultChars * scale),
+          headChars: Math.round(config.toolResultHeadChars * scale),
+          tailChars: Math.round(config.toolResultTailChars * scale),
           toolName: exec.name,
           callId: String(exec.callId),
           sessionId,
@@ -296,6 +375,9 @@ export function apply(ctx: Context, config: Config): void {
 
         if (sessionId !== undefined) {
           ledger.recordInlineSlice(sessionId, outcome.charsSaved, outcome.spilled)
+        }
+        if (outcome.spilled && outcome.spillLocator !== undefined && exec.agent?.session !== undefined) {
+          recordToolSpill(exec.agent.session, exec.name, outcome.spillLocator)
         }
 
         return {

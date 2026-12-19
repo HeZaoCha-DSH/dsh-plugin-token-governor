@@ -57,7 +57,7 @@ describe('dsh-token-governor standalone BI CLI', () => {
     const jsonOut = join(dir, 'out.json')
     const csvOut = join(dir, 'out.csv')
 
-    const rHtml = await runCli(['report', '--sessions-dir', dir, '--ledger', 'off', '--since', '2026-12-18T00:00:00Z', '--max-files', '10', '--format', 'html', '--out', htmlOut])
+    const rHtml = await runCli(['report', '--sessions-dir', dir, '--ledger', 'off', '--no-cache', '--since', '2026-12-18T00:00:00Z', '--max-files', '10', '--format', 'html', '--out', htmlOut])
     expect(rHtml.exitCode).toBe(0)
     expect(await readFile(htmlOut, 'utf8')).toContain('<!DOCTYPE html>')
 

@@ -11,6 +11,7 @@ export interface CliRunOptions {
   readonly format: 'html' | 'json' | 'csv'
   readonly sessionsDir: string
   readonly ledgerPath: string | null
+  readonly scanCachePath?: string | null | undefined
   readonly outPath: string
   readonly since?: string | undefined
   readonly maxFiles?: number | undefined
@@ -35,6 +36,7 @@ export function parseCliArgs(argv: readonly string[]): CliRunOptions {
   let format: 'html' | 'json' | 'csv' = 'html'
   let sessionsDir = resolveDefaultSessionsDir()
   let ledgerPath: string | null = resolveDefaultLedgerPath()
+  let scanCachePath: string | null | undefined
   let outPath = ''
   let since: string | undefined
   let maxFiles: number | undefined
@@ -68,6 +70,8 @@ export function parseCliArgs(argv: readonly string[]): CliRunOptions {
       if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`Invalid --max-files "${next}".`)
       maxFiles = parsed
       i += 1
+    } else if (flag === '--no-cache') {
+      scanCachePath = null
     } else if (flag === '--help' || flag === '-h') {
       return {
         command: 'help',
@@ -86,6 +90,7 @@ export function parseCliArgs(argv: readonly string[]): CliRunOptions {
     format,
     sessionsDir,
     ledgerPath,
+    scanCachePath,
     outPath: outPath || join(resolveDefaultReportDir(), `bi-report.${format}`),
     since,
     maxFiles,
@@ -113,6 +118,7 @@ export async function runCli(argv: readonly string[]): Promise<{ exitCode: numbe
         '  --out <file>               Output report file path',
         '  --since <ISO-date>         Optional governor activation timestamp for Before/After split',
         '  --max-files <N>            Maximum session log files to scan',
+        '  --no-cache                 Disable persistent disk scan cache (force full rescan)',
       ].join('\n'),
     }
   }
@@ -120,6 +126,7 @@ export async function runCli(argv: readonly string[]): Promise<{ exitCode: numbe
   const report = await buildBiReport({
     sessionsDir: opts.sessionsDir,
     ledgerPath: opts.ledgerPath,
+    scanCachePath: opts.scanCachePath,
     since: opts.since,
     maxFiles: opts.maxFiles,
   })
