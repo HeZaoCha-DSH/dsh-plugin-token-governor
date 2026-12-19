@@ -286,8 +286,10 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     })
     expect(ratioRes.abortedByLimit).toBe(true)
 
-    // 2b. Repeated ZSTD magic bytes O(N^2) CPU DoS guard
-    const repeatedMagic = Buffer.concat(Array.from({ length: 120 }, () => Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00])))
+    // 2b. Repeated ZSTD magic bytes with invalid frame descriptor O(N^2) CPU DoS guard
+    const repeatedMagic = Buffer.concat(
+      Array.from({ length: 120 }, () => Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff, 0xff])),
+    )
     const acc3 = createLineAccumulator()
     const dosRes = parseMultiFrameZstd(repeatedMagic, acc3)
     expect(dosRes.abortedByLimit).toBe(true)
