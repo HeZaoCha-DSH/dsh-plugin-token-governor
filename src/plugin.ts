@@ -613,7 +613,10 @@ export function apply(ctx: Context, config: Config): void {
           const outPath = join(resolveDefaultReportDir(), `bi-report.${fmtArg}`)
           const body =
             fmtArg === 'html'
-              ? renderBiHtml(report)
+              ? renderBiHtml(report, {
+                  defaultLocale: config.dashboardDefaultLocale,
+                  pageSize: config.dashboardPageSize,
+                })
               : fmtArg === 'csv'
                 ? renderBiCsv(report)
                 : `${JSON.stringify(report, null, 2)}\n`
@@ -812,7 +815,13 @@ export function apply(ctx: Context, config: Config): void {
             res.end()
             return
           }
-          res.end(renderBiHtml(await loadLiveReport(), { scriptNonce: nonce }))
+          res.end(
+            renderBiHtml(await loadLiveReport(), {
+              scriptNonce: nonce,
+              defaultLocale: config.dashboardDefaultLocale,
+              pageSize: config.dashboardPageSize,
+            }),
+          )
         }),
       }),
       webServer.register({
@@ -827,7 +836,15 @@ export function apply(ctx: Context, config: Config): void {
             res.end()
             return
           }
-          res.end(JSON.stringify(await loadLiveReport()))
+          res.end(
+            JSON.stringify({
+              ...(await loadLiveReport()),
+              uiConfig: {
+                defaultLocale: config.dashboardDefaultLocale,
+                pageSize: config.dashboardPageSize,
+              },
+            }),
+          )
         }),
       }),
       webServer.register({

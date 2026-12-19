@@ -2,6 +2,8 @@ import Schema from '@deepseek-ai/schemastery'
 
 export const EFFORT_OVERRIDES = ['inherit', 'off', 'low', 'medium', 'high'] as const
 export type EffortOverride = (typeof EFFORT_OVERRIDES)[number]
+export const DASHBOARD_LOCALES = ['auto', 'zh', 'en'] as const
+export type DashboardLocale = (typeof DASHBOARD_LOCALES)[number]
 
 export interface Config {
   /** Master switch for runtime governance hooks. */
@@ -50,6 +52,10 @@ export interface Config {
   usdToCnyRate: number
   /** Spill re-read ratio threshold above which per-tool inline cap auto-relaxes (0 disables). */
   adaptiveSpillReReadRate: number
+  /** Default display language for the built-in BI dashboard ('auto' follows host/browser locale). */
+  dashboardDefaultLocale: DashboardLocale
+  /** Default rows per page in the BI dashboard session table (5-100). */
+  dashboardPageSize: number
 }
 
 export const DEFAULT_EXEMPT_TOOLS = ['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
@@ -78,6 +84,8 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   pricingOutputPerM: Schema.number().min(0).default(0.42).description('BI 成本估算参考单价：每百万输出 Token（USD）。'),
   usdToCnyRate: Schema.number().min(0.1).default(7.2).description('BI 报表双币种换算汇率（USD → CNY）。'),
   adaptiveSpillReReadRate: Schema.number().min(0).max(1).default(0.3).description('落盘回读率自适应阈值：某工具截断落盘后被模型回读比例超过该值（默认 0.3 即 30%）时自动放宽该工具内联上限（0 为关闭）。'),
+  dashboardDefaultLocale: Schema.union(DASHBOARD_LOCALES).default('auto').description('内置 BI 看板默认语言（auto 跟随系统/浏览器语言，可选 zh / en，支持看板内一键实时切换）。'),
+  dashboardPageSize: Schema.natural().min(5).max(100).default(20).description('内置 BI 看板会话列表默认每页显示条数（5–100，支持在看板内切换 10/20/50/100）。'),
 }) as unknown as Schema<Partial<Config>, Config>
 
 /** Fail fast at plugin mount when cross-field budget relationships are contradictory. */

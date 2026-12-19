@@ -165,6 +165,8 @@ export interface BuildBiReportOptions {
 
 export interface RenderBiHtmlOptions {
   readonly scriptNonce?: string | undefined
+  readonly defaultLocale?: 'auto' | 'zh' | 'en' | undefined
+  readonly pageSize?: number | undefined
 }
 
 const scanSummaryCache = new Map<string, ScannedLogSummary | null>()
@@ -958,16 +960,16 @@ function renderTrendSvg(daily: readonly DailyPoint[]): string {
 
 function renderBreakdownBars(b: SavingsBreakdown): string {
   const items = [
-    { label: 'Inline Tool-Result Slicing (tools/post-execute)', val: b.inlineSlicingTokens, color: '#10b981' },
-    { label: 'Proactive Prefix Compaction (agent/pre-step)', val: b.compactionTokens, color: '#3b82f6' },
-    { label: 'Deterministic Tool-Result Prune (zero-LLM)', val: b.pruneTokens, color: '#8b5cf6' },
-    { label: 'Subagent Reasoning Effort Tiering (est.)', val: b.reasoningTieringEstTokens, color: '#f59e0b' },
+    { key: 'mechInline', label: 'Inline Tool-Result Slicing (tools/post-execute)', val: b.inlineSlicingTokens, color: '#10b981' },
+    { key: 'mechCompact', label: 'Proactive Prefix Compaction (agent/pre-step)', val: b.compactionTokens, color: '#3b82f6' },
+    { key: 'mechPrune', label: 'Deterministic Tool-Result Prune (zero-LLM)', val: b.pruneTokens, color: '#8b5cf6' },
+    { key: 'mechReason', label: 'Subagent Reasoning Effort Tiering (est.)', val: b.reasoningTieringEstTokens, color: '#f59e0b' },
   ]
   const maxVal = Math.max(1, ...items.map((x) => x.val))
   return items
     .map((x) => {
       const pct = Math.min(100, Math.round((x.val / maxVal) * 100))
-      return `<div class="bar-row"><div class="bar-head"><span>${escapeHtml(x.label)}</span><strong>${escapeHtml(fmtCompact(x.val))} tok</strong></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${x.color}"></div></div></div>`
+      return `<div class="bar-row"><div class="bar-head"><span data-i18n="${x.key}">${escapeHtml(x.label)}</span><strong>${escapeHtml(fmtCompact(x.val))} tok</strong></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${x.color}"></div></div></div>`
     })
     .join('')
 }
@@ -993,6 +995,13 @@ export function renderBiHtml(report: BiReport, options?: RenderBiHtmlOptions): s
     options?.scriptNonce !== undefined && options.scriptNonce.length > 0
       ? ` nonce="${escapeHtml(options.scriptNonce)}"`
       : ''
+  const defaultLocale = options?.defaultLocale ?? 'auto'
+  const defaultPageSize = Math.min(100, Math.max(5, Math.round(options?.pageSize ?? 20)))
+  const subShare =
+    report.overall.sessions > 0
+      ? ((report.overall.subagentSessions / report.overall.sessions) * 100).toFixed(1)
+      : '0.0'
+  const spillHealthy = report.after.spillReReadRate <= 30
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1001,109 +1010,136 @@ export function renderBiHtml(report: BiReport, options?: RenderBiHtmlOptions): s
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>dsh-token-governor BI Analytics Dashboard</title>
 <style>
-:root{--bg:#0b1120;--panel:#111827;--border:#1f2937;--text:#f3f4f6;--muted:#9ca3af;--accent:#10b981;--blue:#3b82f6;--amber:#f59e0b;--red:#ef4444}
-[data-theme="light"]{--bg:#f8fafc;--panel:#ffffff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b}
+:root{--bg:#090e1a;--panel:#111827;--panel-alt:#0f172a;--border:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#10b981;--blue:#3b82f6;--violet:#8b5cf6;--amber:#f59e0b;--red:#ef4444;--shadow:0 8px 24px rgba(0,0,0,.28)}
+[data-theme="light"]{--bg:#f8fafc;--panel:#ffffff;--panel-alt:#f1f5f9;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--shadow:0 4px 16px rgba(15,23,42,.06)}
 *{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
-.wrap{max-width:1280px;margin:0 auto;padding:24px}
-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px}
-h1{margin:0;font-size:22px;letter-spacing:-0.01em}
-.sub{color:var(--muted);font-size:13px;margin-top:4px}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.5;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1320px;margin:0 auto;padding:24px 20px 36px}
+.hero{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px;margin-bottom:18px;padding:18px 20px;border-radius:14px;background:linear-gradient(135deg,rgba(16,185,129,.12),rgba(59,130,246,.08) 55%,var(--panel));border:1px solid var(--border);box-shadow:var(--shadow)}
+h1{margin:0;font-size:21px;font-weight:700;letter-spacing:-0.015em}
+.sub{color:var(--muted);font-size:12.5px;margin-top:4px}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
-button{background:var(--panel);color:var(--text);border:1px solid var(--border);padding:7px 12px;border-radius:8px;cursor:pointer;font-size:13px}
-button:hover{border-color:var(--accent)}
-.grid-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-bottom:18px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
-.kpi-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em}
-.kpi-val{font-size:26px;font-weight:700;margin:6px 0 4px}
+button{background:var(--panel);color:var(--text);border:1px solid var(--border);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:12.5px;font-weight:500;transition:border-color .15s,background .15s}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--panel-alt)}
+button:disabled{opacity:.42;cursor:not-allowed}
+.btn-accent{border-color:rgba(16,185,129,.45);color:var(--accent)}
+.grid-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:14px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:13px;padding:16px 18px;box-shadow:var(--shadow)}
+.kpi-label{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:600}
+.kpi-val{font-size:27px;font-weight:750;margin:6px 0 4px;font-variant-numeric:tabular-nums;letter-spacing:-0.02em}
 .kpi-sub{font-size:12px;color:var(--muted)}
-.badge{display:inline-block;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600}
+.health-strip{display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:11px 16px;margin-bottom:16px;border-radius:11px;background:var(--panel);border:1px solid var(--border);font-size:12.5px}
+.health-sep{color:var(--border)}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}
 .badge-good{background:rgba(16,185,129,.16);color:#10b981}
 .badge-info{background:rgba(59,130,246,.16);color:#3b82f6}
-.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin-bottom:18px}
-h2{margin:0 0 12px;font-size:15px}
+.badge-warn{background:rgba(245,158,11,.18);color:#f59e0b}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px;margin-bottom:16px}
+h2{margin:0 0 12px;font-size:15px;font-weight:650}
 .chart-svg{width:100%;height:auto;display:block}
 .grid{stroke:var(--border);stroke-width:1}
 .axis{fill:var(--muted);font-size:11px}
-.legend{display:flex;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
 .bar-row{margin-bottom:12px}
-.bar-head{display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px}
-.bar-track{height:9px;background:var(--border);border-radius:999px;overflow:hidden}
+.bar-head{display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:4px;font-variant-numeric:tabular-nums}
+.bar-track{height:8px;background:var(--border);border-radius:999px;overflow:hidden}
 .bar-fill{height:100%;border-radius:999px}
-.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:12px;align-items:center}
-input,select{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:13px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:9px 10px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap}
-th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none}
+.toolbar{display:flex;flex-wrap:wrap;gap:9px;margin-bottom:12px;align-items:center}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12.5px}
+input[type="search"]{min-width:220px;flex:1 1 220px}
+.table-wrap{max-height:460px;overflow:auto;border:1px solid var(--border);border-radius:9px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+thead th{position:sticky;top:0;z-index:2;background:var(--panel-alt);padding:9px 10px;border-bottom:1px solid var(--border);color:var(--muted);font-weight:600;text-align:left;cursor:pointer;user-select:none;white-space:nowrap}
+tbody td{padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+tbody tr:hover{background:rgba(148,163,184,.06)}
 .num{text-align:right;font-variant-numeric:tabular-nums}
-.table-wrap{overflow-x:auto}
+.pager{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-top:12px;font-size:12.5px;color:var(--muted)}
+.pager-btns{display:flex;gap:6px;align-items:center}
 .empty{padding:24px;color:var(--muted);text-align:center}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header>
+  <header class="hero">
     <div>
-      <h1>dsh-token-governor — Token Governance &amp; BI Savings Report</h1>
-      <div class="sub">Generated ${escapeHtml(report.generatedAt)} · Scanned ${report.scannedFiles.toLocaleString('en-US')} session logs (${report.overall.sessions.toLocaleString('en-US')} active, ${report.overall.calls.toLocaleString('en-US')} LLM calls) · Ledger sessions: ${report.ledgerSessions.toLocaleString('en-US')}</div>
+      <h1 data-i18n="title">dsh-token-governor — Token Governance &amp; BI Savings Report</h1>
+      <div class="sub" id="hero-sub">Generated ${escapeHtml(report.generatedAt)} · Scanned ${report.scannedFiles.toLocaleString('en-US')} session logs (${report.overall.sessions.toLocaleString('en-US')} active, ${report.overall.calls.toLocaleString('en-US')} LLM calls) · Ledger sessions: ${report.ledgerSessions.toLocaleString('en-US')}</div>
     </div>
     <div class="actions">
-      <button id="btn-theme" type="button">Toggle Theme</button>
-      <button id="btn-csv" type="button">Export CSV (Top 100)</button>
-      <button id="btn-json" type="button">Export JSON</button>
+      <button id="btn-lang" class="btn-accent" type="button">中文</button>
+      <button id="btn-theme" type="button" data-i18n="btnTheme">Toggle Theme</button>
+      <button id="btn-csv" type="button" data-i18n="btnCsv">Export CSV</button>
+      <button id="btn-json" type="button" data-i18n="btnJson">Export JSON</button>
     </div>
   </header>
 
   <section class="grid-kpi">
     <div class="card">
-      <div class="kpi-label">Avg Tokens / Call (Before → After)</div>
-      <div class="kpi-val">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.avgTokensPerCall : report.overall.avgTokensPerCall))}</div>
-      <div class="kpi-sub">Baseline: ${escapeHtml(fmtCompact(report.before.avgTokensPerCall))} · Delta: <span class="badge badge-good">${escapeHtml(avgDelta)}</span></div>
+      <div class="kpi-label" data-i18n="kpiAvg">Avg Tokens / Call (Before → After)</div>
+      <div class="kpi-val" style="color:var(--accent)">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.avgTokensPerCall : report.overall.avgTokensPerCall))}</div>
+      <div class="kpi-sub"><span data-i18n="baseline">Baseline</span>: ${escapeHtml(fmtCompact(report.before.avgTokensPerCall))} · <span data-i18n="delta">Delta</span>: <span class="badge badge-good">${escapeHtml(avgDelta)}</span></div>
     </div>
     <div class="card">
-      <div class="kpi-label">P90 Peak Context Window</div>
-      <div class="kpi-val">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.p90PeakPrompt : report.overall.p90PeakPrompt))}</div>
-      <div class="kpi-sub">Baseline P90: ${escapeHtml(fmtCompact(report.before.p90PeakPrompt))} · Delta: <span class="badge badge-info">${escapeHtml(p90Delta)}</span></div>
+      <div class="kpi-label" data-i18n="kpiP90">P90 Peak Context Window</div>
+      <div class="kpi-val" style="color:var(--blue)">${escapeHtml(fmtCompact(report.after.calls > 0 ? report.after.p90PeakPrompt : report.overall.p90PeakPrompt))}</div>
+      <div class="kpi-sub"><span data-i18n="baselineP90">Baseline P90</span>: ${escapeHtml(fmtCompact(report.before.p90PeakPrompt))} · <span data-i18n="delta">Delta</span>: <span class="badge badge-info">${escapeHtml(p90Delta)}</span></div>
     </div>
     <div class="card">
-      <div class="kpi-label">KV Prefix Cache Hit Rate</div>
-      <div class="kpi-val">${(report.after.calls > 0 ? report.after.cacheHitRate : report.overall.cacheHitRate).toFixed(1)}%</div>
-      <div class="kpi-sub">Baseline: ${report.before.cacheHitRate.toFixed(1)}% · Shift: ${escapeHtml(cacheDelta)}</div>
+      <div class="kpi-label" data-i18n="kpiCache">KV Prefix Cache Hit Rate</div>
+      <div class="kpi-val" style="color:var(--amber)">${(report.after.calls > 0 ? report.after.cacheHitRate : report.overall.cacheHitRate).toFixed(1)}%</div>
+      <div class="kpi-sub"><span data-i18n="baseline">Baseline</span>: ${report.before.cacheHitRate.toFixed(1)}% · <span data-i18n="shift">Shift</span>: ${escapeHtml(cacheDelta)}</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Compounded Tokens Saved &amp; Est. Value</div>
-      <div class="kpi-val">${escapeHtml(fmtCompact(report.savingsBreakdown.totalCompoundedTokens))}</div>
-      <div class="kpi-sub">Est. saved: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · Spill re-read: ${report.after.spillReReadRate.toFixed(1)}% (${report.after.adaptiveRelaxations} auto-relaxed)</div>
+      <div class="kpi-label" data-i18n="kpiSaved">Compounded Tokens Saved &amp; Est. Value</div>
+      <div class="kpi-val" style="color:var(--violet)">${escapeHtml(fmtCompact(report.savingsBreakdown.totalCompoundedTokens))}</div>
+      <div class="kpi-sub"><span data-i18n="estSaved">Est. saved</span>: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · <span data-i18n="totalSpend">Total spend</span>: ¥${report.overall.estCostCny.toFixed(2)}</div>
     </div>
+  </section>
+
+  <section class="health-strip">
+    <span><span data-i18n="healthSpill">Spill Re-read Rate</span>: <strong>${report.after.spillReReadRate.toFixed(1)}%</strong> <span class="badge ${spillHealthy ? 'badge-good' : 'badge-warn'}" data-i18n="${spillHealthy ? 'healthHealthy' : 'healthRelaxed'}">${spillHealthy ? 'Healthy' : 'Auto-Relaxed'}</span> (${report.after.adaptiveRelaxations} <span data-i18n="autoRelax">auto-relaxed</span>)</span>
+    <span class="health-sep">|</span>
+    <span><span data-i18n="healthSubagent">Subagent Share</span>: <strong>${subShare}%</strong> (${report.overall.subagentSessions}/${report.overall.sessions})</span>
+    <span class="health-sep">|</span>
+    <span><span data-i18n="healthDays">Active Days</span>: <strong>${report.daily.length}</strong></span>
+    <span class="health-sep">|</span>
+    <span><span data-i18n="healthTotalTok">Total Tokens</span>: <strong>${escapeHtml(fmtCompact(report.overall.totalTokens))}</strong></span>
   </section>
 
   <section class="grid-2">
     <div class="card">
-      <h2>Daily Avg Tokens / Call &amp; KV Cache Hit Trend (Last 30 Days)</h2>
+      <h2 data-i18n="trendTitle">Daily Avg Tokens / Call &amp; KV Cache Hit Trend (Last 30 Days)</h2>
       ${renderTrendSvg(report.daily)}
       <div class="legend">
-        <span><i class="dot" style="background:#3b82f6"></i>Baseline Avg Tok/Call</span>
-        <span><i class="dot" style="background:#10b981"></i>Governed Avg Tok/Call</span>
-        <span><i class="dot" style="background:#f59e0b"></i>KV Cache Hit % (dashed)</span>
+        <span><i class="dot" style="background:#3b82f6"></i><span data-i18n="legBase">Baseline Avg Tok/Call</span></span>
+        <span><i class="dot" style="background:#10b981"></i><span data-i18n="legGov">Governed Avg Tok/Call</span></span>
+        <span><i class="dot" style="background:#f59e0b"></i><span data-i18n="legCache">KV Cache Hit % (dashed)</span></span>
       </div>
     </div>
     <div class="card">
-      <h2>Governance Savings Breakdown (Compounded Prompt + Reasoning)</h2>
+      <h2 data-i18n="breakTitle">Governance Savings Breakdown (Compounded Prompt + Reasoning)</h2>
       ${renderBreakdownBars(report.savingsBreakdown)}
-      <div class="kpi-sub" style="margin-top:14px">Reference pricing: $${report.pricing.uncachedInputPerM}/M uncached in · $${report.pricing.cacheReadPerM}/M cache read · $${report.pricing.outputPerM}/M out (1 USD = ¥${report.pricing.usdToCnyRate}).</div>
+      <div class="kpi-sub" id="pricing-note" style="margin-top:14px">Reference pricing: $${report.pricing.uncachedInputPerM}/M uncached in · $${report.pricing.cacheReadPerM}/M cache read · $${report.pricing.outputPerM}/M out (1 USD = ¥${report.pricing.usdToCnyRate}).</div>
     </div>
   </section>
 
   <section class="card">
-    <h2>Top Sessions Drill-Down (Top 100 by Total Tokens)</h2>
+    <h2 data-i18n="tableTitle">Top Sessions Drill-Down (Paginated &amp; Sticky Scroll)</h2>
     <div class="toolbar">
       <input id="q" type="search" placeholder="Filter by session ID or workspace..."/>
       <select id="mode">
-        <option value="all">All Sessions</option>
-        <option value="governed">Governed Only</option>
-        <option value="baseline">Baseline Only</option>
-        <option value="subagent">Subagents Only</option>
+        <option value="all" data-i18n="optAll">All Sessions</option>
+        <option value="governed" data-i18n="optGov">Governed Only</option>
+        <option value="baseline" data-i18n="optBase">Baseline Only</option>
+        <option value="subagent" data-i18n="optSub">Subagents Only</option>
+        <option value="root" data-i18n="optRoot">Root Only</option>
+      </select>
+      <select id="page-size">
+        ${Array.from(new Set([10, 20, 50, 100, defaultPageSize]))
+          .sort((a, b) => a - b)
+          .map((n) => `<option value="${n}"${n === defaultPageSize ? ' selected' : ''}>${n} / page</option>`)
+          .join('')}
       </select>
       <span id="row-count" class="sub"></span>
     </div>
@@ -1111,38 +1147,157 @@ th{color:var(--muted);font-weight:600;cursor:pointer;user-select:none}
       <table>
         <thead>
           <tr>
-            <th data-k="date">Date</th>
-            <th data-k="sessionId">Session</th>
-            <th data-k="governed">Mode</th>
-            <th data-k="calls" class="num">Calls</th>
-            <th data-k="avgTokensPerCall" class="num">Avg Tok/Call</th>
-            <th data-k="peakPromptTokens" class="num">Peak Prompt</th>
-            <th data-k="cacheHitRate" class="num">Cache Hit %</th>
-            <th data-k="compoundedTokensSaved" class="num">Saved Tok</th>
-            <th data-k="estCostCny" class="num">Est. ¥</th>
+            <th data-k="date" data-i18n="colDate">Date</th>
+            <th data-k="sessionId" data-i18n="colSession">Session</th>
+            <th data-k="governed" data-i18n="colMode">Mode</th>
+            <th data-k="isSubagent" data-i18n="colRole">Role</th>
+            <th data-k="calls" class="num" data-i18n="colCalls">Calls</th>
+            <th data-k="totalTokens" class="num" data-i18n="colTotal">Total Tok</th>
+            <th data-k="avgTokensPerCall" class="num" data-i18n="colAvg">Avg Tok/Call</th>
+            <th data-k="peakPromptTokens" class="num" data-i18n="colPeak">Peak Prompt</th>
+            <th data-k="cacheHitRate" class="num" data-i18n="colCache">Cache Hit %</th>
+            <th data-k="spillReReads" class="num" data-i18n="colReread">Re-read</th>
+            <th data-k="compoundedTokensSaved" class="num" data-i18n="colSaved">Saved Tok</th>
+            <th data-k="estCostCny" class="num" data-i18n="colCost">Est. ¥</th>
           </tr>
         </thead>
         <tbody id="tbody"></tbody>
       </table>
     </div>
+    <div class="pager">
+      <span id="page-info"></span>
+      <div class="pager-btns">
+        <button id="pg-first" type="button" data-i18n="pgFirst">First</button>
+        <button id="pg-prev" type="button" data-i18n="pgPrev">Prev</button>
+        <button id="pg-next" type="button" data-i18n="pgNext">Next</button>
+        <button id="pg-last" type="button" data-i18n="pgLast">Last</button>
+      </div>
+    </div>
   </section>
 </div>
 <script${nonceAttr}>
 const REPORT = ${safeEmbeddedJson(report)};
-let sortKey = 'totalTokens', sortAsc = false;
+const UI_DEFAULTS = ${safeEmbeddedJson({ defaultLocale, defaultPageSize })};
+const I18N = {
+  zh: {
+    title: 'dsh-token-governor — Token 治理与 BI 节省看板',
+    btnTheme: '切换深/浅色', btnCsv: '导出 CSV', btnJson: '导出 JSON', langBtn: 'EN',
+    kpiAvg: '单次调用均耗（治理前 → 后）', kpiP90: 'P90 上下文峰值窗口',
+    kpiCache: 'KV 前缀缓存命中率', kpiSaved: '复利节省 Token 与估算价值',
+    baseline: '基线', baselineP90: '基线 P90', delta: '变化', shift: '变动',
+    estSaved: '预计节省', totalSpend: '历史总估算',
+    healthSpill: '落盘回读率', healthHealthy: '健康', healthRelaxed: '已自适应放宽', autoRelax: '次自动放宽',
+    healthSubagent: '子代理占比', healthDays: '活跃天数', healthTotalTok: '累计总消耗',
+    trendTitle: '每日单次均耗与 KV 缓存命中趋势（近 30 天）',
+    legBase: '基线均耗/次', legGov: '治理后均耗/次', legCache: 'KV 缓存命中率（虚线）',
+    breakTitle: '各治理机制复利节省拆解（输入复利 + 推理分级）',
+    mechInline: '大输出语义切片落盘（tools/post-execute）', mechCompact: '高水位早期压缩（agent/pre-step）',
+    mechPrune: '旧工具结果零 LLM 裁剪', mechReason: '子代理推理强度分级（估算）',
+    tableTitle: '高消耗会话明细（支持吸顶滚动与分页）',
+    searchPh: '按会话 ID 或工作区路径搜索…',
+    optAll: '全部会话', optGov: '仅已治理', optBase: '仅基线', optSub: '仅子代理', optRoot: '仅主会话',
+    colDate: '日期', colSession: '会话 ID', colMode: '状态', colRole: '角色',
+    colCalls: '调用', colTotal: '总 Token', colAvg: '均耗/次', colPeak: '峰值',
+    colCache: '缓存%', colReread: '回读', colSaved: '节省', colCost: '估算费用',
+    badgeGov: '已治理', badgeBase: '基线', badgeSub: '子代理', badgeRoot: '主会话',
+    pgFirst: '首页', pgPrev: '上一页', pgNext: '下一页', pgLast: '末页',
+    empty: '暂无匹配的会话记录。',
+    perPage: (n) => '每页 ' + n + ' 条',
+    heroSub: (r) => '生成于 ' + r.generatedAt + ' · 扫描 ' + fmt(r.scannedFiles) + ' 份日志（' + fmt(r.overall.sessions) + ' 个活跃会话，' + fmt(r.overall.calls) + ' 次调用）· 账本 ' + fmt(r.ledgerSessions) + ' 会话',
+    pricingNote: (p) => '参考单价：未命中 $' + p.uncachedInputPerM + '/M · 缓存命中 $' + p.cacheReadPerM + '/M · 输出 $' + p.outputPerM + '/M（1 USD = ¥' + p.usdToCnyRate + '）。',
+    pageInfo: (p, ps, tot, a, b) => '第 ' + p + ' / ' + ps + ' 页 · 共 ' + tot + ' 条（展示 ' + a + '–' + b + '）',
+    rowCount: (n) => '匹配 ' + n + ' 条会话',
+  },
+  en: {
+    title: 'dsh-token-governor — Token Governance & BI Savings Report',
+    btnTheme: 'Toggle Theme', btnCsv: 'Export CSV', btnJson: 'Export JSON', langBtn: '中文',
+    kpiAvg: 'Avg Tokens / Call (Before → After)', kpiP90: 'P90 Peak Context Window',
+    kpiCache: 'KV Prefix Cache Hit Rate', kpiSaved: 'Compounded Tokens Saved & Est. Value',
+    baseline: 'Baseline', baselineP90: 'Baseline P90', delta: 'Delta', shift: 'Shift',
+    estSaved: 'Est. saved', totalSpend: 'Total spend',
+    healthSpill: 'Spill Re-read Rate', healthHealthy: 'Healthy', healthRelaxed: 'Auto-Relaxed', autoRelax: 'auto-relaxed',
+    healthSubagent: 'Subagent Share', healthDays: 'Active Days', healthTotalTok: 'Total Tokens',
+    trendTitle: 'Daily Avg Tokens / Call & KV Cache Hit Trend (Last 30 Days)',
+    legBase: 'Baseline Avg Tok/Call', legGov: 'Governed Avg Tok/Call', legCache: 'KV Cache Hit % (dashed)',
+    breakTitle: 'Governance Savings Breakdown (Compounded Prompt + Reasoning)',
+    mechInline: 'Inline Tool-Result Slicing (tools/post-execute)', mechCompact: 'Proactive Prefix Compaction (agent/pre-step)',
+    mechPrune: 'Deterministic Tool-Result Prune (zero-LLM)', mechReason: 'Subagent Reasoning Effort Tiering (est.)',
+    tableTitle: 'Top Sessions Drill-Down (Paginated & Sticky Scroll)',
+    searchPh: 'Filter by session ID or workspace...',
+    optAll: 'All Sessions', optGov: 'Governed Only', optBase: 'Baseline Only', optSub: 'Subagents Only', optRoot: 'Root Only',
+    colDate: 'Date', colSession: 'Session', colMode: 'Mode', colRole: 'Role',
+    colCalls: 'Calls', colTotal: 'Total Tok', colAvg: 'Avg Tok/Call', colPeak: 'Peak Prompt',
+    colCache: 'Cache Hit %', colReread: 'Re-read', colSaved: 'Saved Tok', colCost: 'Est. ¥',
+    badgeGov: 'Governed', badgeBase: 'Baseline', badgeSub: 'Subagent', badgeRoot: 'Root',
+    pgFirst: 'First', pgPrev: 'Prev', pgNext: 'Next', pgLast: 'Last',
+    empty: 'No matching sessions.',
+    perPage: (n) => n + ' / page',
+    heroSub: (r) => 'Generated ' + r.generatedAt + ' · Scanned ' + fmt(r.scannedFiles) + ' session logs (' + fmt(r.overall.sessions) + ' active, ' + fmt(r.overall.calls) + ' LLM calls) · Ledger sessions: ' + fmt(r.ledgerSessions),
+    pricingNote: (p) => 'Reference pricing: $' + p.uncachedInputPerM + '/M uncached in · $' + p.cacheReadPerM + '/M cache read · $' + p.outputPerM + '/M out (1 USD = ¥' + p.usdToCnyRate + ').',
+    pageInfo: (p, ps, tot, a, b) => 'Page ' + p + ' of ' + ps + ' · ' + tot + ' sessions (showing ' + a + '–' + b + ')',
+    rowCount: (n) => n + ' session(s) matched',
+  },
+};
+let savedLang = null;
+try { savedLang = localStorage.getItem('dsh-tg-locale'); } catch {}
+let lang =
+  savedLang === 'zh' || savedLang === 'en'
+    ? savedLang
+    : UI_DEFAULTS.defaultLocale === 'zh' || UI_DEFAULTS.defaultLocale === 'en'
+      ? UI_DEFAULTS.defaultLocale
+      : (navigator.language || '').toLowerCase().startsWith('zh')
+        ? 'zh'
+        : 'en';
+try {
+  if (localStorage.getItem('dsh-tg-theme') === 'light') document.documentElement.dataset.theme = 'light';
+} catch {}
+let sortKey = 'totalTokens', sortAsc = false, page = 1, pageSize = UI_DEFAULTS.defaultPageSize || 20;
 const tbody = document.getElementById('tbody');
 const qEl = document.getElementById('q');
 const modeEl = document.getElementById('mode');
+const psEl = document.getElementById('page-size');
 const countEl = document.getElementById('row-count');
+const pageInfoEl = document.getElementById('page-info');
+const btnFirst = document.getElementById('pg-first');
+const btnPrev = document.getElementById('pg-prev');
+const btnNext = document.getElementById('pg-next');
+const btnLast = document.getElementById('pg-last');
+psEl.value = String(pageSize);
 function fmt(n){ return Number(n||0).toLocaleString('en-US'); }
 function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+function applyLang(){
+  const d = I18N[lang] || I18N.en;
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  document.getElementById('btn-lang').textContent = d.langBtn;
+  qEl.placeholder = d.searchPh;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const k = el.getAttribute('data-i18n');
+    if (typeof d[k] === 'string') el.textContent = d[k];
+  });
+  Array.from(psEl.options).forEach(o => { o.textContent = d.perPage(o.value); });
+  document.getElementById('hero-sub').textContent = d.heroSub(REPORT);
+  document.getElementById('pricing-note').textContent = d.pricingNote(REPORT.pricing);
+  renderTable();
+}
+function updateSortHeaders(){
+  const d = I18N[lang] || I18N.en;
+  document.querySelectorAll('th[data-k]').forEach(th => {
+    const k = th.getAttribute('data-k');
+    const i18nKey = th.getAttribute('data-i18n');
+    const base = (i18nKey && typeof d[i18nKey] === 'string') ? d[i18nKey] : th.textContent;
+    th.textContent = base + (sortKey === k ? (sortAsc ? ' ▲' : ' ▼') : '');
+  });
+}
 function renderTable(){
+  updateSortHeaders();
+  const d = I18N[lang] || I18N.en;
   const q = qEl.value.trim().toLowerCase();
   const m = modeEl.value;
   const rows = REPORT.topSessions.filter(r => {
     if (m === 'governed' && !r.governed) return false;
     if (m === 'baseline' && r.governed) return false;
     if (m === 'subagent' && !r.isSubagent) return false;
+    if (m === 'root' && r.isSubagent) return false;
     if (q && !(r.sessionId.toLowerCase().includes(q) || r.workspace.toLowerCase().includes(q))) return false;
     return true;
   }).sort((a,b) => {
@@ -1150,15 +1305,31 @@ function renderTable(){
     if (va === vb) return 0;
     return (va < vb ? -1 : 1) * (sortAsc ? 1 : -1);
   });
-  countEl.textContent = rows.length + ' session(s) shown';
-  tbody.innerHTML = rows.map(r => '<tr>'
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  if (page > totalPages) page = totalPages;
+  const start = (page - 1) * pageSize;
+  const slice = rows.slice(start, start + pageSize);
+  countEl.textContent = d.rowCount(rows.length);
+  pageInfoEl.textContent = d.pageInfo(page, totalPages, rows.length, rows.length ? start + 1 : 0, Math.min(rows.length, start + pageSize));
+  btnFirst.disabled = page <= 1;
+  btnPrev.disabled = page <= 1;
+  btnNext.disabled = page >= totalPages;
+  btnLast.disabled = page >= totalPages;
+  if (slice.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="12" class="empty">' + esc(d.empty) + '</td></tr>';
+    return;
+  }
+  tbody.innerHTML = slice.map(r => '<tr>'
     + '<td>' + esc(r.date) + '</td>'
-    + '<td title="' + esc(r.workspace || r.sessionId) + '">' + esc(r.sessionId.slice(0, 28)) + (r.isSubagent ? ' <span class="badge badge-info">sub</span>' : '') + '</td>'
-    + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + (r.governed ? 'Governed' : 'Baseline') + '</span></td>'
+    + '<td title="' + esc(r.sessionId + (r.workspace ? ' (' + r.workspace + ')' : '')) + '">' + esc(r.sessionId.slice(0, 28)) + (r.sessionId.length > 28 ? '…' : '') + '</td>'
+    + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + esc(r.governed ? d.badgeGov : d.badgeBase) + '</span></td>'
+    + '<td>' + esc(r.isSubagent ? d.badgeSub : d.badgeRoot) + '</td>'
     + '<td class="num">' + fmt(r.calls) + '</td>'
+    + '<td class="num">' + fmt(r.totalTokens) + '</td>'
     + '<td class="num">' + fmt(r.avgTokensPerCall) + '</td>'
     + '<td class="num">' + fmt(r.peakPromptTokens) + '</td>'
     + '<td class="num">' + r.cacheHitRate.toFixed(1) + '%</td>'
+    + '<td class="num">' + (r.spillReReads || 0) + '/' + (r.spilledResults || 0) + '</td>'
     + '<td class="num">' + fmt(r.compoundedTokensSaved) + '</td>'
     + '<td class="num">¥' + r.estCostCny.toFixed(2) + '</td>'
     + '</tr>').join('');
@@ -1167,12 +1338,25 @@ document.querySelectorAll('th[data-k]').forEach(th => th.addEventListener('click
   const k = th.getAttribute('data-k');
   sortAsc = sortKey === k ? !sortAsc : false;
   sortKey = k;
+  page = 1;
   renderTable();
 }));
-qEl.addEventListener('input', renderTable);
-modeEl.addEventListener('change', renderTable);
+qEl.addEventListener('input', () => { page = 1; renderTable(); });
+modeEl.addEventListener('change', () => { page = 1; renderTable(); });
+psEl.addEventListener('change', () => { pageSize = Number(psEl.value) || 20; page = 1; renderTable(); });
+btnFirst.addEventListener('click', () => { page = 1; renderTable(); });
+btnPrev.addEventListener('click', () => { page = Math.max(1, page - 1); renderTable(); });
+btnNext.addEventListener('click', () => { page += 1; renderTable(); });
+btnLast.addEventListener('click', () => { page = 999999; renderTable(); });
+document.getElementById('btn-lang').addEventListener('click', () => {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  try { localStorage.setItem('dsh-tg-locale', lang); } catch {}
+  applyLang();
+});
 document.getElementById('btn-theme').addEventListener('click', () => {
-  document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'light' ? '' : 'light';
+  const next = document.documentElement.dataset.theme === 'light' ? '' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('dsh-tg-theme', next); } catch {}
 });
 function download(name, mime, text){
   const a = document.createElement('a');
@@ -1183,7 +1367,7 @@ function download(name, mime, text){
 }
 document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json', JSON.stringify(REPORT, null, 2)));
 document.getElementById('btn-csv').addEventListener('click', () => {
-  const cols = ['sessionId','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','compoundedTokensSaved','estCostUsd','estCostCny'];
+  const cols = ['sessionId','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','compoundedTokensSaved','estCostUsd','estCostCny'];
   const csv = [cols.join(',')].concat(REPORT.topSessions.map(r => cols.map(c => {
     let s = String(r[c] ?? '');
     if (/^[\\t\\r\\n]|^\\s*[=+\\-@]/.test(s)) s = "'" + s;
@@ -1191,7 +1375,7 @@ document.getElementById('btn-csv').addEventListener('click', () => {
   }).join(','))).join('\\n');
   download('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv);
 });
-renderTable();
+applyLang();
 </script>
 </body>
 </html>

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Context & Token Governor",
-    "description": "Zero-prompt-bloat session token governance for DeepSeek Harness: discrete watermark compaction, oversized tool-result spill, adaptive reasoning-effort tiering, KV cache-drop telemetry, and /token-guard command."
+    "description": "Zero-prompt-bloat session token governance & built-in BI analytics for DeepSeek Harness: embedded bilingual (ZH/EN) savings dashboard right in plugin settings (paginated & scrollable), discrete watermark compaction, structure-aware semantic slicing with adaptive spill re-read relaxation, and KV cache-drop telemetry."
   }
 }

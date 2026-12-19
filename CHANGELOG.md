@@ -5,6 +5,14 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-20
+
+### Added
+
+- **Built-in DSH Plugin Settings Embedded BI Dashboard** (`client/index.js`, `package.json#dsh.client`, `exports["./client"]`): mounts the live bilingual BI analytics dashboard directly inside DeepSeek Harness Desktop/Web's built-in Plugin Settings page (`plugins.detail.section` & `plugins.bundle.config`), alongside configurable `dashboardDefaultLocale` (`auto` / `zh` / `en`) and `dashboardPageSize` (`5`–`100`).
+- **Sticky-Header Scrollable & Paginated Session Table**: fixed-height scrollable container (`max-height: 460px` standalone / `360px` embedded) with full client-side pagination (`10 / 20 / 50 / 100` rows per page, First/Prev/Next/Last navigation, live page/range indicator) preventing overly long pages.
+- **Full Bilingual (中文 / English) UI & Visual Redesign**: one-click `中文 / EN` real-time switcher (persisted in `localStorage`) covering 100% of titles, KPI cards, Before/After deltas, Quality Health strip (Spill Re-read Rate + Subagent Share + Active Days), charts, filters, pagination, and session badges, with refined Dark/Light visual hierarchy.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added

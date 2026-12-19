@@ -135,6 +135,14 @@ export function checkDirectory(rootDir) {
     }
   }
 
+  if (hasFile('client/index.js')) {
+    expectedLib.add('lib/client.js')
+    if (!hasFile('lib/client.js')) fail('missing built lib/client.js for client/index.js')
+    else if (statSync(join(rootDir, 'client/index.js')).mtimeMs > statSync(join(rootDir, 'lib/client.js')).mtimeMs + 50) {
+      fail('stale build output: client/index.js is newer than lib/client.js')
+    }
+  }
+
   const libFiles = walk('lib')
   for (const lf of libFiles) {
     if (!expectedLib.has(lf)) fail(`stale or unexpected file in lib/: ${lf}`)

@@ -209,7 +209,16 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(report.skippedFiles).toBe(2)
     expect(report.overall.sessions).toBe(0)
     expect(report.comparison.hasBaselineAndGoverned).toBe(false)
-    expect(renderBiHtml(report, { scriptNonce: 'test-nonce-123' })).toContain('nonce="test-nonce-123"')
+    expect(renderBiHtml(report, { scriptNonce: 'test-nonce-123', defaultLocale: 'zh', pageSize: 10 })).toContain(
+      'nonce="test-nonce-123"',
+    )
+    const zhHtml = renderBiHtml(report, { defaultLocale: 'zh', pageSize: 10 })
+    expect(zhHtml).toContain('"defaultLocale":"zh"')
+    expect(zhHtml).toContain('"defaultPageSize":10')
+    expect(zhHtml).toContain('id="btn-lang"')
+    expect(zhHtml).toContain('id="page-size"')
+    expect(zhHtml).toContain('id="pg-next"')
+    expect(zhHtml).toContain('Token 治理与 BI 节省看板')
     expect(renderBiCsv(report).trim().split('\n')).toHaveLength(1)
   })
 

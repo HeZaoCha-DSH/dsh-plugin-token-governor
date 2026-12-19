@@ -112,6 +112,43 @@ describe('Package manifest, slim public surface, and isolated npm pack contract'
           name: 'context-governor',
           defaultMax: 180_000,
         })
+
+        // Verify built-in DSH Settings client bundle (lib/client.js) loads via window.__ModuleLoader__
+        // and registers cleanly into plugins.detail.section and plugins.bundle.config slots.
+        const clientPath = join(work, 'package', 'lib', 'client.js')
+        expect(existsSync(clientPath)).toBe(true)
+        const clientProbe = spawnSync(
+          process.execPath,
+          [
+            '-e',
+            `const fs = require('node:fs');
+             const vm = require('node:vm');
+             let registered = null;
+             const sandbox = { window: { __ModuleLoader__: { load: (def) => { registered = def } } } };
+             vm.runInNewContext(fs.readFileSync(${JSON.stringify(clientPath)}, 'utf8'), sandbox);
+             const fakeReact = { createElement: (t, p, ...c) => ({ t, p, c }), useState: (v) => [typeof v === 'function' ? v() : v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useCallback: (f) => f };
+             const mod = registered.factory((id) => (id === 'react' ? fakeReact : {}));
+             const slots = [];
+             const locales = [];
+             mod.apply({
+               effect: (fn) => fn(),
+               locale: { register: (ns, d) => locales.push([ns, Object.keys(d).sort()]) },
+               slots: {
+                 inject: (name, cb) => { slots.push(name); cb(); },
+                 register: (opts, comp) => ({ opts, comp }),
+               },
+             });
+             console.log(JSON.stringify({ id: registered.id, slots, locales }));`,
+          ],
+          { cwd: work, encoding: 'utf8' },
+        )
+        expect(clientProbe.stderr).toBe('')
+        expect(clientProbe.status).toBe(0)
+        expect(JSON.parse(clientProbe.stdout.trim())).toEqual({
+          id: 'dsh-token-governor',
+          slots: ['plugins.detail.section'],
+          locales: [['dsh-token-governor', ['en', 'zh']]],
+        })
       } finally {
         rmSync(work, { recursive: true, force: true })
       }
