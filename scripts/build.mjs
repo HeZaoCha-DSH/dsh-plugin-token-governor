@@ -3,7 +3,7 @@
  * Clean lib/ and compile TypeScript sources to ESM JavaScript + declarations.
  */
 import { spawnSync } from 'node:child_process'
-import { rmSync } from 'node:fs'
+import { chmodSync, existsSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,5 +32,13 @@ if (result.error !== undefined) {
 }
 if (result.status !== 0) {
   process.exit(result.status ?? 1)
+}
+const cliEntry = join(root, 'lib', 'cli.js')
+if (existsSync(cliEntry)) {
+  try {
+    chmodSync(cliEntry, 0o755)
+  } catch {
+    // Windows filesystems ignore POSIX execute bits.
+  }
 }
 console.log('build ok -> lib/')

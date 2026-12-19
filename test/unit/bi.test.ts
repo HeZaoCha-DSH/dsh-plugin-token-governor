@@ -185,14 +185,27 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(renderBiHtml(report2)).toContain('B')
   })
 
-  it('handles empty directories gracefully without NaN or division by zero', async () => {
+  it('handles empty directories and corrupt zstd frames gracefully without NaN or division by zero', async () => {
     const emptyDir = await mkdtemp(join(tmpdir(), 'dsh-bi-empty-'))
     tempDirs.push(emptyDir)
+    // Corrupt zstd file with valid RFC 8878 magic followed by invalid payload bytes.
+    await writeFile(
+      join(emptyDir, 'corrupt.jsonl.zstd'),
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0x00, 0x01]),
+    )
+    // Valid JSONL header with zero assistant/message usage events.
+    await writeFile(
+      join(emptyDir, 'nocalls.jsonl'),
+      `${JSON.stringify({ id: 'no-calls', createdAt: Date.now() })}\n`,
+      'utf8',
+    )
     const report = await buildBiReport({
       sessionsDir: emptyDir,
       ledgerPath: null,
       since: '2026-12-19T00:00:00Z',
     })
+    expect(report.scannedFiles).toBe(2)
+    expect(report.skippedFiles).toBe(2)
     expect(report.overall.sessions).toBe(0)
     expect(report.comparison.hasBaselineAndGoverned).toBe(false)
     expect(renderBiHtml(report)).toContain('No daily session usage data yet.')
