@@ -29,7 +29,11 @@ On 1M-context models, default compaction waits until ~800K tokens (`contextWindo
 ### Via `dsh` CLI
 
 ```sh
-dsh plugin --profile <profile-name> add dsh-context-governor --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/
+# Option A: Pin directly to the immutable CNB release tarball (coexists seamlessly with npmjs.org plugins)
+dsh plugin --profile <profile-name> add "https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/dsh-context-governor/-/dsh-context-governor-1.0.0.tgz"
+
+# Option B: Install via the CNB public npm registry
+dsh plugin --profile <profile-name> add dsh-context-governor@1.0.0 --registry=https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/
 ```
 
 ## Slash Commands (0 Prompt Token Cost)
