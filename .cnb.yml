@@ -104,7 +104,7 @@ main:
             repoUrlHttps: $CNB_REPO_URL_HTTPS
 
 "v*":
-  tag_push:
+  tag_push: &release-pipelines
     - name: release-publish-dual-npm-and-git-release
       runner:
         tags: cnb:arch:amd64
@@ -170,3 +170,4 @@ main:
             title: "$CNB_BRANCH"
             descriptionFromFile: LATEST_CHANGELOG.md
             latest: true
+  api_trigger_publish: *release-pipelines

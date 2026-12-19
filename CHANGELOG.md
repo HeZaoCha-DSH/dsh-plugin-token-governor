@@ -5,6 +5,12 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-19
+
+### Changed
+
+- Enabled `api_trigger_publish` on `v*` tags and triggered official dual-registry release of `dsh-token-governor` to global `npmjs.org` and CNB public npm registry.
+
 ## [1.1.0] - 2026-12-19
 
 ### Changed
