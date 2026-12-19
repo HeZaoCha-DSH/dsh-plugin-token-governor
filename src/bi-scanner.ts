@@ -212,6 +212,14 @@ export function parseMultiFrameZstd(
       i += 1
       continue
     }
+    if (decoded.length === 0) {
+      failedAttempts += 1
+      if (failedAttempts > 64) {
+        return { ok: false, abortedByLimit: true }
+      }
+      i = nextIdx
+      continue
+    }
 
     totalDecompressed += decoded.length
     if (
