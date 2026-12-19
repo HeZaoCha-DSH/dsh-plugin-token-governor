@@ -764,7 +764,13 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
       estCostUsd: Number(d.estCostUsd.toFixed(4)),
     }))
 
-  const topSessions = [...rows].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 100)
+  // Always retain up to 100 newest governed sessions PLUS up to 100 highest-spend baseline sessions
+  // so lean governed sessions are never hidden behind giant historical baseline logs.
+  const newestGoverned = [...afterRows].sort((a, b) => b.timestampMs - a.timestampMs).slice(0, 100)
+  const biggestBaseline = [...beforeRows].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 100)
+  const topSessions = [...newestGoverned, ...biggestBaseline].sort((a, b) =>
+    a.governed !== b.governed ? (a.governed ? -1 : 1) : b.totalTokens - a.totalTokens,
+  )
 
   return {
     generatedAt: new Date().toISOString(),
@@ -1249,7 +1255,12 @@ let lang =
         ? 'zh'
         : 'en';
 try {
-  if (localStorage.getItem('dsh-tg-theme') === 'light') document.documentElement.dataset.theme = 'light';
+  const savedTheme = localStorage.getItem('dsh-tg-theme');
+  if (savedTheme === 'light' || savedTheme === 'dark') {
+    document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : '';
+  } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    document.documentElement.dataset.theme = 'light';
+  }
 } catch {}
 let sortKey = 'totalTokens', sortAsc = false, page = 1, pageSize = UI_DEFAULTS.defaultPageSize || 20;
 const tbody = document.getElementById('tbody');
@@ -1354,8 +1365,8 @@ document.getElementById('btn-lang').addEventListener('click', () => {
   applyLang();
 });
 document.getElementById('btn-theme').addEventListener('click', () => {
-  const next = document.documentElement.dataset.theme === 'light' ? '' : 'light';
-  document.documentElement.dataset.theme = next;
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next === 'light' ? 'light' : '';
   try { localStorage.setItem('dsh-tg-theme', next); } catch {}
 });
 function download(name, mime, text){

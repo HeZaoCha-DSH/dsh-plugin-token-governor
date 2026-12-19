@@ -221,11 +221,38 @@ window.__ModuleLoader__.load({
       downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv)
     }
 
-    const STROKE = 'var(--dsw-alias-settings-card-stroke, var(--dsw-alias-border-l2, rgba(148,163,184,0.22)))'
-    const SURFACE = 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-secondary, rgba(15,23,42,0.04)))'
+    // Real DSH Desktop light/dark theme tokens (--dsw-alias-* verified from shipped DSH 0.3 themes)
+    const BG_BASE = 'var(--dsw-alias-bg-base, var(--dsw-alias-bg-layer-1, transparent))'
+    const BG_CARD = 'var(--dsw-alias-bg-layer-2, var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-secondary, rgba(127,127,127,0.06))))'
+    const BG_ELEVATED = 'var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-secondary, rgba(127,127,127,0.09))))'
+    const STROKE = 'var(--dsw-alias-border-l2, var(--dsw-alias-border-l1, rgba(148,163,184,0.24)))'
     const TEXT_PRI = 'var(--dsw-alias-label-primary, inherit)'
+    const TEXT_SEC = 'var(--dsw-alias-label-secondary, var(--dsw-alias-text-secondary, inherit))'
     const TEXT_MUT = 'var(--dsw-alias-label-tertiary, #64748b)'
+    const ACCENT_GOOD = 'var(--dsw-alias-state-success-primary, #10b981)'
+    const ACCENT_INFO = 'var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary, #3b82f6))'
+    const ACCENT_WARN = 'var(--dsw-alias-state-warn-primary, #f59e0b)'
     const RADIUS = 'var(--dsw-radius-lg, 10px)'
+
+    const SCOPED_CSS = `
+.dsh-tg-root{color:${TEXT_PRI};width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;gap:14px;padding:16px;border-radius:${RADIUS};border:1px solid ${STROKE};background:${BG_CARD};font-family:inherit}
+.dsh-tg-root *{box-sizing:border-box}
+.dsh-tg-btn{background:${BG_ELEVATED};color:${TEXT_PRI};border:1px solid ${STROKE};border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer;font-weight:500;transition:border-color 150ms ease,background-color 150ms ease,opacity 150ms ease}
+.dsh-tg-btn:hover:not(:disabled){border-color:${ACCENT_GOOD};background:var(--dsw-alias-interactive-bg-hover,${BG_ELEVATED})}
+.dsh-tg-btn:focus-visible,.dsh-tg-input:focus-visible{outline:2px solid ${ACCENT_INFO};outline-offset:1px}
+.dsh-tg-btn:disabled{opacity:.42;cursor:not-allowed}
+.dsh-tg-btn-accent{border-color:${ACCENT_GOOD};color:${ACCENT_GOOD}}
+.dsh-tg-input{background:${BG_BASE};color:${TEXT_PRI};border:1px solid ${STROKE};border-radius:7px;padding:6px 9px;font-size:12px}
+.dsh-tg-input option{background:${BG_CARD};color:${TEXT_PRI}}
+.dsh-tg-kpi{padding:12px 14px;border-radius:9px;border:1px solid ${STROKE};background:${BG_ELEVATED};transition:border-color 150ms ease}
+.dsh-tg-kpi:hover{border-color:${ACCENT_INFO}}
+.dsh-tg-table-wrap{max-height:360px;overflow:auto;border-radius:8px;border:1px solid ${STROKE};background:${BG_BASE}}
+.dsh-tg-table{width:100%;border-collapse:collapse}
+.dsh-tg-table thead th{position:sticky;top:0;z-index:2;background:${BG_ELEVATED};color:${TEXT_SEC};padding:8px 9px;border-bottom:1px solid ${STROKE};font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;user-select:none}
+.dsh-tg-table tbody td{padding:7px 9px;border-bottom:1px solid ${STROKE};font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums;color:${TEXT_PRI}}
+.dsh-tg-table tbody tr:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(148,163,184,0.08))}
+@media (prefers-reduced-motion:reduce){.dsh-tg-btn,.dsh-tg-kpi{transition:none}}
+`
 
     function EmbeddedBiDashboard() {
       const [report, setReport] = useState(null)
@@ -324,40 +351,11 @@ window.__ModuleLoader__.load({
         setPage(1)
       }
 
-      const btnStyle = {
-        background: 'transparent',
-        color: TEXT_PRI,
-        border: `1px solid ${STROKE}`,
-        borderRadius: 7,
-        padding: '5px 10px',
-        fontSize: 12,
-        cursor: 'pointer',
-        fontWeight: 500,
-      }
+      const btnStyle = undefined
+      const inputStyle = undefined
+      const wrapStyle = undefined
 
-      const inputStyle = {
-        background: 'transparent',
-        color: TEXT_PRI,
-        border: `1px solid ${STROKE}`,
-        borderRadius: 7,
-        padding: '5px 9px',
-        fontSize: 12,
-      }
-
-      const wrapStyle = {
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 14,
-        width: '100%',
-        minWidth: 0,
-        boxSizing: 'border-box',
-        padding: 16,
-        borderRadius: RADIUS,
-        border: `1px solid ${STROKE}`,
-        background: SURFACE,
-        color: TEXT_PRI,
-        marginTop: 8,
-      }
+      const styleEl = h('style', { key: 'dsh-tg-style' }, SCOPED_CSS)
 
       const openFullHtml = async () => {
         const isHttp = typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')
@@ -387,30 +385,31 @@ window.__ModuleLoader__.load({
           })) : null,
         ),
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
-          h('button', { type: 'button', style: btnStyle, onClick: toggleLang }, dict.langSwitch),
-          h('button', { type: 'button', style: btnStyle, onClick: () => void loadReport(), disabled: loading }, loading ? dict.refreshing : dict.refresh),
-          h('button', { type: 'button', style: btnStyle, onClick: () => void openFullHtml(), disabled: !report }, dict.openFull),
-          h('button', { type: 'button', style: btnStyle, onClick: () => report && exportReportCsv(report), disabled: !report }, dict.exportCsv),
-          h('button', { type: 'button', style: btnStyle, onClick: () => report && downloadBlob('dsh-token-governor-bi.json', 'application/json', JSON.stringify(report, null, 2)), disabled: !report }, dict.exportJson),
+          h('button', { type: 'button', className: 'dsh-tg-btn dsh-tg-btn-accent', onClick: toggleLang }, dict.langSwitch),
+          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void loadReport(), disabled: loading }, loading ? dict.refreshing : dict.refresh),
+          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void openFullHtml(), disabled: !report }, dict.openFull),
+          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => report && void exportReportCsv(report), disabled: !report }, dict.exportCsv),
+          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => report && downloadBlob('dsh-token-governor-bi.json', 'application/json', JSON.stringify(report, null, 2)), disabled: !report }, dict.exportJson),
         ),
       )
 
       if (loading && !report) {
-        return h('section', { style: wrapStyle }, header, h('div', { style: { padding: '24px 0', textAlign: 'center', fontSize: 13, color: TEXT_MUT } }, dict.loading))
+        return h('section', { className: 'dsh-tg-root', style: wrapStyle }, styleEl, header, h('div', { style: { padding: '24px 0', textAlign: 'center', fontSize: 13, color: TEXT_MUT } }, dict.loading))
       }
 
       if (error && !report) {
-        return h('section', { style: wrapStyle },
+        return h('section', { className: 'dsh-tg-root', style: wrapStyle },
+          styleEl,
           header,
-          h('div', { style: { padding: '16px', borderRadius: 8, border: '1px solid rgba(239,68,68,0.35)', color: '#ef4444', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
+          h('div', { style: { padding: '16px', borderRadius: 8, border: '1px solid rgba(239,68,68,0.35)', color: 'var(--dsw-alias-state-error-primary, #ef4444)', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
             h('span', null, fmt(dict.loadError, { error })),
-            h('button', { type: 'button', style: btnStyle, onClick: () => void loadReport() }, dict.retry),
+            h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void loadReport() }, dict.retry),
           ),
         )
       }
 
       if (!report) {
-        return h('section', { style: wrapStyle }, header, h('div', { style: { padding: '24px 0', textAlign: 'center', fontSize: 13, color: TEXT_MUT } }, dict.loading))
+        return h('section', { className: 'dsh-tg-root', style: wrapStyle }, styleEl, header, h('div', { style: { padding: '24px 0', textAlign: 'center', fontSize: 13, color: TEXT_MUT } }, dict.loading))
       }
 
       const overall = report.overall || {}
@@ -430,16 +429,16 @@ window.__ModuleLoader__.load({
       const spillHealthy = spillRate <= 30
 
       const kpiCard = (key, label, value, sub, accent) =>
-        h('div', { key, style: { padding: '12px 14px', borderRadius: 9, border: `1px solid ${STROKE}`, background: 'rgba(127,127,127,0.03)' } },
-          h('div', { style: { fontSize: 11, color: TEXT_MUT, textTransform: 'uppercase', letterSpacing: '0.04em' } }, label),
+        h('div', { key, className: 'dsh-tg-kpi' },
+          h('div', { style: { fontSize: 11, color: TEXT_MUT, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 } }, label),
           h('div', { style: { fontSize: 22, fontWeight: 700, margin: '4px 0 3px', fontVariantNumeric: 'tabular-nums', color: accent || TEXT_PRI } }, value),
-          h('div', { style: { fontSize: 11, color: TEXT_MUT } }, sub),
+          h('div', { style: { fontSize: 11.5, color: TEXT_MUT } }, sub),
         )
 
       const kpiGrid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 } },
-        kpiCard('avg', dict.kpiAvg, avgVal, `${dict.baseline}: ${fmtCompact(before.avgTokensPerCall)} · ${dict.delta}: ${fmtDelta(comp.avgTokensPerCallDeltaPct, '%')}`, '#10b981'),
-        kpiCard('p90', dict.kpiP90, p90Val, `${dict.baseline}: ${fmtCompact(before.p90PeakPrompt)} · ${dict.delta}: ${fmtDelta(comp.p90PeakPromptDeltaPct, '%')}`, '#3b82f6'),
-        kpiCard('cache', dict.kpiCache, cacheVal, `${dict.baseline}: ${Number(before.cacheHitRate || 0).toFixed(1)}% · ${dict.shift}: ${fmtDelta(comp.cacheHitRateDeltaPp, 'pp')}`, '#f59e0b'),
+        kpiCard('avg', dict.kpiAvg, avgVal, `${dict.baseline}: ${fmtCompact(before.avgTokensPerCall)} · ${dict.delta}: ${fmtDelta(comp.avgTokensPerCallDeltaPct, '%')}`, ACCENT_GOOD),
+        kpiCard('p90', dict.kpiP90, p90Val, `${dict.baseline}: ${fmtCompact(before.p90PeakPrompt)} · ${dict.delta}: ${fmtDelta(comp.p90PeakPromptDeltaPct, '%')}`, ACCENT_INFO),
+        kpiCard('cache', dict.kpiCache, cacheVal, `${dict.baseline}: ${Number(before.cacheHitRate || 0).toFixed(1)}% · ${dict.shift}: ${fmtDelta(comp.cacheHitRateDeltaPp, 'pp')}`, ACCENT_WARN),
         kpiCard('saved', dict.kpiSaved, savedVal, `${dict.estSaved}: ¥${Number(after.estSavedCny || 0).toFixed(2)} ($${Number(after.estSavedUsd || 0).toFixed(4)}) · ${dict.totalSpend}: ¥${Number(overall.estCostCny || 0).toFixed(2)}`, '#8b5cf6'),
       )
 
@@ -484,29 +483,8 @@ window.__ModuleLoader__.load({
         })) : null,
       )
 
-      const thStyle = (align) => ({
-        position: 'sticky',
-        top: 0,
-        zIndex: 1,
-        background: 'var(--dsw-alias-bg-primary, var(--dsw-alias-settings-card-fill, Canvas))',
-        padding: '8px 9px',
-        borderBottom: `1px solid ${STROKE}`,
-        textAlign: align || 'left',
-        fontSize: 11,
-        color: TEXT_MUT,
-        fontWeight: 600,
-        cursor: 'pointer',
-        whiteSpace: 'nowrap',
-        userSelect: 'none',
-      })
-      const tdStyle = (align) => ({
-        padding: '7px 9px',
-        borderBottom: `1px solid ${STROKE}`,
-        textAlign: align || 'left',
-        fontSize: 12,
-        whiteSpace: 'nowrap',
-        fontVariantNumeric: 'tabular-nums',
-      })
+      const thStyle = (align) => ({ textAlign: align || 'left' })
+      const tdStyle = (align) => ({ textAlign: align || 'left' })
 
       const cols = [
         ['sessionId', dict.colSession, 'left'],
@@ -528,27 +506,28 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10, alignItems: 'center' } },
           h('input', {
             type: 'search',
+            className: 'dsh-tg-input',
             value: query,
             placeholder: dict.searchPlaceholder,
             onChange: (e) => { setQuery(e.target.value); setPage(1) },
             style: { ...inputStyle, minWidth: 200, flex: '1 1 200px' },
           }),
-          h('select', { value: statusFilter, onChange: (e) => { setStatusFilter(e.target.value); setPage(1) }, style: inputStyle },
+          h('select', { className: 'dsh-tg-input', value: statusFilter, onChange: (e) => { setStatusFilter(e.target.value); setPage(1) } },
             h('option', { value: 'all' }, dict.filterAll),
             h('option', { value: 'governed' }, dict.filterGov),
             h('option', { value: 'baseline' }, dict.filterBase),
           ),
-          h('select', { value: roleFilter, onChange: (e) => { setRoleFilter(e.target.value); setPage(1) }, style: inputStyle },
+          h('select', { className: 'dsh-tg-input', value: roleFilter, onChange: (e) => { setRoleFilter(e.target.value); setPage(1) } },
             h('option', { value: 'all' }, dict.roleAll),
             h('option', { value: 'root' }, dict.roleRoot),
             h('option', { value: 'subagent' }, dict.roleSub),
           ),
-          h('select', { value: String(pageSize), onChange: (e) => { setPageSize(Number(e.target.value) || 20); setPage(1) }, style: inputStyle },
+          h('select', { className: 'dsh-tg-input', value: String(pageSize), onChange: (e) => { setPageSize(Number(e.target.value) || 20); setPage(1) } },
             Array.from(new Set([10, 20, 50, 100, pageSize])).sort((a, b) => a - b).map((n) => h('option', { key: n, value: String(n) }, fmt(dict.perPage, { n }))),
           ),
         ),
-        h('div', { style: { maxHeight: 360, overflow: 'auto', borderRadius: 7, border: `1px solid ${STROKE}` } },
-          h('table', { style: { width: '100%', borderCollapse: 'collapse' } },
+        h('div', { className: 'dsh-tg-table-wrap' },
+          h('table', { className: 'dsh-tg-table' },
             h('thead', null,
               h('tr', null, cols.map(([k, label, align]) =>
                 h('th', { key: k, style: thStyle(align), onClick: () => onSort(k) }, `${label}${sortKey === k ? (sortAsc ? ' ▲' : ' ▼') : ''}`),
@@ -583,15 +562,15 @@ window.__ModuleLoader__.load({
             to: Math.min(filteredRows.length, startIdx + pageSize),
           })),
           h('div', { style: { display: 'flex', gap: 6 } },
-            h('button', { type: 'button', style: btnStyle, disabled: safePage <= 1, onClick: () => setPage(1) }, dict.first),
-            h('button', { type: 'button', style: btnStyle, disabled: safePage <= 1, onClick: () => setPage((p) => Math.max(1, p - 1)) }, dict.prev),
-            h('button', { type: 'button', style: btnStyle, disabled: safePage >= totalPages, onClick: () => setPage((p) => Math.min(totalPages, p + 1)) }, dict.next),
-            h('button', { type: 'button', style: btnStyle, disabled: safePage >= totalPages, onClick: () => setPage(totalPages) }, dict.last),
+            h('button', { type: 'button', className: 'dsh-tg-btn', disabled: safePage <= 1, onClick: () => setPage(1) }, dict.first),
+            h('button', { type: 'button', className: 'dsh-tg-btn', disabled: safePage <= 1, onClick: () => setPage((p) => Math.max(1, p - 1)) }, dict.prev),
+            h('button', { type: 'button', className: 'dsh-tg-btn', disabled: safePage >= totalPages, onClick: () => setPage((p) => Math.min(totalPages, p + 1)) }, dict.next),
+            h('button', { type: 'button', className: 'dsh-tg-btn', disabled: safePage >= totalPages, onClick: () => setPage(totalPages) }, dict.last),
           ),
         ),
       )
 
-      return h('section', { style: wrapStyle, 'data-dsh-token-governor-bi': '1' }, header, kpiGrid, healthStrip, breakdown, tableSection)
+      return h('section', { className: 'dsh-tg-root', style: wrapStyle, 'data-dsh-token-governor-bi': '1' }, styleEl, header, kpiGrid, healthStrip, breakdown, tableSection)
     }
 
     function NavIcon({ size, active }) {
