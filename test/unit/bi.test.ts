@@ -435,4 +435,94 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     const afterPoison = await scanSessionLogs(workerDir, 100, { scanCachePath: poisonedCache })
     expect(afterPoison.sessions.size).toBe(26)
   })
+
+  it('enriches human-readable session titles from projCacheDir and computes per-session saved value', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-bi-titles-'))
+    const projDir = join(dir, 'projcache')
+    await mkdir(projDir, { recursive: true })
+    tempDirs.push(dir)
+
+    await writeFile(
+      join(dir, 'root.jsonl'),
+      [
+        JSON.stringify({ id: 'session-root-12345678', createdAt: Date.parse('2026-12-19T10:00:00Z'), cwd: '/work/Cratlas' }),
+        JSON.stringify({ type: 'assistant/message', time: Date.parse('2026-12-19T10:05:00Z'), data: { usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 200 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'sub.jsonl'),
+      [
+        JSON.stringify({ id: 'session-sub-87654321', origin: 'subagent', createdAt: Date.parse('2026-12-19T10:00:00Z'), cwd: '/work/HarnessAgent' }),
+        JSON.stringify({ type: 'assistant/message', time: Date.parse('2026-12-19T10:06:00Z'), data: { usage: { inputTokens: 500, cacheReadTokens: 4500, outputTokens: 100 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'fallback.jsonl'),
+      [
+        JSON.stringify({ id: 'session-nofiles-99999999', createdAt: Date.parse('2026-12-19T10:00:00Z'), cwd: '/work/MyApp' }),
+        JSON.stringify({ type: 'assistant/message', time: Date.parse('2026-12-19T10:07:00Z'), data: { usage: { inputTokens: 500, cacheReadTokens: 500, outputTokens: 50 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    // Root session projcache uses title.val
+    await writeFile(
+      join(projDir, 'session-root-12345678.json'),
+      JSON.stringify({ record: { rows: { title: { val: '  分析本项目   架构  ' } } } }),
+      'utf8',
+    )
+    // Subagent projcache (stored without session- prefix) prefers subagent.identity.label over generic title
+    await writeFile(
+      join(projDir, 'sub-87654321.json'),
+      JSON.stringify({
+        record: {
+          rows: {
+            title: { val: 'You have joined the team' },
+            subagent: { val: { identity: { label: '核验可再生缓存与证据' } } },
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const tl = new TelemetryLedger(8)
+    tl.recordInlineSlice('session-root-12345678', 400_000, true)
+    tl.recordAssistantUsage(
+      'session-root-12345678',
+      1,
+      { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 200, totalTokens: 10200 },
+      0.3,
+      16_384,
+    )
+
+    const report = await buildBiReport({
+      sessionsDir: dir,
+      ledgerPath: null,
+      scanCachePath: null,
+      projCacheDir: projDir,
+      liveSnapshots: [tl.getOrCreate('session-root-12345678')],
+    })
+
+    const rootRow = report.topSessions.find((r) => r.sessionId === 'session-root-12345678')
+    const subRow = report.topSessions.find((r) => r.sessionId === 'session-sub-87654321')
+    const fbRow = report.topSessions.find((r) => r.sessionId === 'session-nofiles-99999999')
+
+    expect(rootRow?.sessionTitle).toBe('分析本项目 架构')
+    expect(rootRow?.estSavedUsd).toBeGreaterThan(0)
+    expect(rootRow?.estSavedCny).toBeGreaterThan(0)
+    expect(subRow?.sessionTitle).toBe('核验可再生缓存与证据')
+    expect(fbRow?.sessionTitle).toBe('MyApp (nofiles-)')
+
+    const csv = renderBiCsv(report)
+    expect(csv).toContain('session_title')
+    expect(csv).toContain('est_saved_cny')
+    expect(csv).toContain('分析本项目 架构')
+
+    const html = renderBiHtml(report, { defaultLocale: 'zh' })
+    expect(html).toContain('会话名称')
+    expect(html).toContain('已节省')
+    expect(html).toContain('实耗费用')
+  })
 })

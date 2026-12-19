@@ -60,6 +60,10 @@ export function resolveDefaultScanCachePath(): string {
   return join(resolveDefaultReportDir(), 'scan-cache.json')
 }
 
+export function resolveDefaultProjCacheDir(): string {
+  return join(resolveDshHome(), 'storages', 'session_projcache', 'sessions')
+}
+
 /**
  * Resolve configured `ledgerPath`, confining plugin-configured paths strictly inside `$DSH_HOME`
  * so untrusted workspace configs cannot traverse or overwrite arbitrary host files.

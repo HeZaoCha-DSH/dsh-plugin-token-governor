@@ -16,6 +16,7 @@ import {
 import {
   readLedgerRecords,
   resolveDefaultLedgerPath,
+  resolveDefaultProjCacheDir,
   resolveDefaultScanCachePath,
   resolveDefaultSessionsDir,
   toLedgerRecord,
@@ -50,6 +51,7 @@ export const DEFAULT_PRICING: PricingConfig = {
 
 export interface BiSessionRow {
   readonly sessionId: string
+  readonly sessionTitle: string
   readonly date: string
   readonly timestampMs: number
   readonly workspace: string
@@ -77,6 +79,8 @@ export interface BiSessionRow {
   readonly spilledResults: number
   readonly spillReReads: number
   readonly adaptiveRelaxations: number
+  readonly estSavedUsd: number
+  readonly estSavedCny: number
   readonly estCostUsd: number
   readonly estCostCny: number
 }
@@ -156,6 +160,7 @@ export interface BuildBiReportOptions {
   sessionsDir?: string | undefined
   ledgerPath?: string | null | undefined
   scanCachePath?: string | null | undefined
+  projCacheDir?: string | null | undefined
   liveSnapshots?: readonly SessionStats[] | undefined
   since?: string | number | undefined
   pricing?: Partial<PricingConfig> | undefined
@@ -264,6 +269,91 @@ async function saveDiskScanCache(cachePath: string): Promise<void> {
   } catch {
     await unlink(tmpPath).catch(() => undefined)
   }
+}
+
+const MAX_PROJCACHE_FILE_BYTES = 2 * 1024 * 1024
+const SAFE_SESSION_FILENAME_RE = /^[a-zA-Z0-9._-]{1,160}$/u
+
+function cleanTitleText(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const collapsed = raw.replace(/\s+/gu, ' ').trim()
+  if (collapsed.length === 0) return ''
+  return collapsed.length > 80 ? `${collapsed.slice(0, 79)}…` : collapsed
+}
+
+function workspaceBasename(workspace: string): string {
+  const parts = workspace.split(/[\\/]+/u).filter(Boolean)
+  return parts[parts.length - 1] ?? ''
+}
+
+function fallbackSessionTitle(sessionId: string, workspace: string): string {
+  const ws = workspaceBasename(workspace)
+  const shortId = sessionId.replace(/^session-/u, '').slice(0, 8)
+  return ws.length > 0 ? `${ws} (${shortId})` : sessionId
+}
+
+async function readProjCacheTitle(
+  sessionId: string,
+  isSubagent: boolean,
+  projCacheDir: string,
+): Promise<string> {
+  if (!SAFE_SESSION_FILENAME_RE.test(sessionId)) return ''
+  const candidates = sessionId.startsWith('session-')
+    ? [`${sessionId}.json`, `${sessionId.slice(8)}.json`]
+    : [`${sessionId}.json`, `session-${sessionId}.json`]
+
+  for (const name of candidates) {
+    const filePath = join(projCacheDir, name)
+    try {
+      const st = await lstat(filePath)
+      if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > MAX_PROJCACHE_FILE_BYTES) continue
+      const parsed = JSON.parse(await readFile(filePath, 'utf8')) as {
+        record?: {
+          rows?: {
+            title?: { val?: unknown }
+            titleSnapshot?: { val?: { title?: unknown } }
+            subagent?: { val?: { identity?: { label?: unknown } } }
+            titleInput?: { val?: { first?: { text?: unknown } } }
+          }
+        }
+      }
+      const r = parsed?.record?.rows
+      if (r === undefined || r === null) continue
+      const subLabel = cleanTitleText(r.subagent?.val?.identity?.label)
+      const explicitTitle = cleanTitleText(r.title?.val) || cleanTitleText(r.titleSnapshot?.val?.title)
+      const firstPrompt = cleanTitleText(r.titleInput?.val?.first?.text)
+      if (isSubagent && subLabel.length > 0) return subLabel
+      if (explicitTitle.length > 0) return explicitTitle
+      if (subLabel.length > 0) return subLabel
+      if (firstPrompt.length > 0) return firstPrompt
+    } catch {
+      // Missing or unreadable projection cache file; try next candidate.
+    }
+  }
+  return ''
+}
+
+async function enrichSessionTitles(
+  rows: readonly BiSessionRow[],
+  projCacheDir: string | null,
+): Promise<BiSessionRow[]> {
+  if (projCacheDir === null || projCacheDir.length === 0 || rows.length === 0) {
+    return rows.map((r) => ({ ...r, sessionTitle: r.sessionTitle || fallbackSessionTitle(r.sessionId, r.workspace) }))
+  }
+  const out: BiSessionRow[] = []
+  const BATCH = 16
+  for (let i = 0; i < rows.length; i += BATCH) {
+    const chunk = rows.slice(i, i + BATCH)
+    const titles = await Promise.all(
+      chunk.map((r) => readProjCacheTitle(r.sessionId, r.isSubagent, projCacheDir)),
+    )
+    for (let j = 0; j < chunk.length; j += 1) {
+      const row = chunk[j]!
+      const resolved = titles[j] || row.sessionTitle || fallbackSessionTitle(row.sessionId, row.workspace)
+      out.push({ ...row, sessionTitle: resolved })
+    }
+  }
+  return out
 }
 
 export function estimateCostUsd(
@@ -630,9 +720,13 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
     const promptTotal = inputTokens + cacheReadTokens + cacheWriteTokens
     const cacheHitRate = promptTotal > 0 ? Number(((cacheReadTokens / promptTotal) * 100).toFixed(2)) : 0
     const estCostUsd = estimateCostUsd(inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, pricing)
+    const compoundedTokensSaved = led?.compoundedTokensSaved ?? 0
+    const blendedPromptPricePerM = pricing.cacheReadPerM * 0.9 + pricing.uncachedInputPerM * 0.1
+    const estSavedUsd = (compoundedTokensSaved * blendedPromptPricePerM) / 1_000_000
 
     rows.push({
       sessionId: id,
+      sessionTitle: '',
       date: formatLocalDate(timestampMs),
       timestampMs,
       workspace: log?.workspace ?? '',
@@ -654,12 +748,14 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
       charsSavedPrune: led?.charsSavedPrune ?? 0,
       proactiveCompactions: led?.proactiveCompactions ?? 0,
       tokensCompacted: led?.tokensCompacted ?? 0,
-      compoundedTokensSaved: led?.compoundedTokensSaved ?? 0,
+      compoundedTokensSaved,
       effortAdjustments: led?.effortAdjustments ?? 0,
       runawayHalts: led?.runawayHalts ?? 0,
       spilledResults: led?.spilledResults ?? 0,
       spillReReads: led?.spillReReads ?? 0,
       adaptiveRelaxations: led?.adaptiveRelaxations ?? 0,
+      estSavedUsd: Number(estSavedUsd.toFixed(4)),
+      estSavedCny: Number((estSavedUsd * pricing.usdToCnyRate).toFixed(2)),
       estCostUsd: Number(estCostUsd.toFixed(4)),
       estCostCny: Number((estCostUsd * pricing.usdToCnyRate).toFixed(2)),
     })
@@ -775,9 +871,11 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
   // so lean governed sessions are never hidden behind giant historical baseline logs.
   const newestGoverned = [...afterRows].sort((a, b) => b.timestampMs - a.timestampMs).slice(0, 100)
   const biggestBaseline = [...beforeRows].sort((a, b) => b.totalTokens - a.totalTokens).slice(0, 100)
-  const topSessions = [...newestGoverned, ...biggestBaseline].sort((a, b) =>
+  const rawTopSessions = [...newestGoverned, ...biggestBaseline].sort((a, b) =>
     a.governed !== b.governed ? (a.governed ? -1 : 1) : b.totalTokens - a.totalTokens,
   )
+  const projCacheDir = options.projCacheDir === undefined ? resolveDefaultProjCacheDir() : options.projCacheDir
+  const topSessions = await enrichSessionTitles(rawTopSessions, projCacheDir)
 
   return {
     generatedAt: new Date().toISOString(),
@@ -811,6 +909,7 @@ function csvCell(value: string | number | boolean): string {
 export function renderBiCsv(report: BiReport): string {
   const header = [
     'session_id',
+    'session_title',
     'date',
     'governed',
     'is_subagent',
@@ -837,6 +936,8 @@ export function renderBiCsv(report: BiReport): string {
     'spilled_results',
     'spill_rereads',
     'adaptive_relaxations',
+    'est_saved_usd',
+    'est_saved_cny',
     'est_cost_usd',
     'est_cost_cny',
   ].join(',')
@@ -846,6 +947,7 @@ export function renderBiCsv(report: BiReport): string {
     lines.push(
       [
         r.sessionId,
+        r.sessionTitle,
         r.date,
         r.governed,
         r.isSubagent,
@@ -872,6 +974,8 @@ export function renderBiCsv(report: BiReport): string {
         r.spilledResults,
         r.spillReReads,
         r.adaptiveRelaxations,
+        r.estSavedUsd,
+        r.estSavedCny,
         r.estCostUsd,
         r.estCostCny,
       ]
@@ -1067,6 +1171,12 @@ thead th{position:sticky;top:0;z-index:2;background:var(--panel-alt);padding:9px
 tbody td{padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
 tbody tr:hover{background:rgba(148,163,184,.06)}
 .num{text-align:right;font-variant-numeric:tabular-nums}
+.sess-cell{max-width:260px;white-space:normal}
+.sess-title{font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:250px}
+.sess-meta{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:250px;margin-top:1px}
+.amt-saved{color:var(--accent);font-weight:600}
+.amt-saved-sub{font-size:11px;color:var(--accent);opacity:.85}
+.amt-spend{color:var(--muted)}
 .pager{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-top:12px;font-size:12.5px;color:var(--muted)}
 .pager-btns{display:flex;gap:6px;align-items:center}
 .empty{padding:24px;color:var(--muted);text-align:center}
@@ -1104,9 +1214,9 @@ tbody tr:hover{background:rgba(148,163,184,.06)}
       <div class="kpi-sub"><span data-i18n="baseline">Baseline</span>: ${report.before.cacheHitRate.toFixed(1)}% · <span data-i18n="shift">Shift</span>: ${escapeHtml(cacheDelta)}</div>
     </div>
     <div class="card">
-      <div class="kpi-label" data-i18n="kpiSaved">Compounded Tokens Saved &amp; Est. Value</div>
+      <div class="kpi-label" data-i18n="kpiSaved">Cumulative Savings (Compounded)</div>
       <div class="kpi-val" style="color:var(--violet)">${escapeHtml(fmtCompact(report.savingsBreakdown.totalCompoundedTokens))}</div>
-      <div class="kpi-sub"><span data-i18n="estSaved">Est. saved</span>: ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)}) · <span data-i18n="totalSpend">Total spend</span>: ¥${report.overall.estCostCny.toFixed(2)}</div>
+      <div class="kpi-sub"><span class="amt-saved"><span data-i18n="estSaved">Saved</span> ¥${report.after.estSavedCny.toFixed(2)} ($${report.after.estSavedUsd.toFixed(4)})</span> · <span data-i18n="totalSpend">Actual spend</span>: ¥${report.overall.estCostCny.toFixed(2)}</div>
     </div>
   </section>
 
@@ -1161,7 +1271,7 @@ tbody tr:hover{background:rgba(148,163,184,.06)}
         <thead>
           <tr>
             <th data-k="date" data-i18n="colDate">Date</th>
-            <th data-k="sessionId" data-i18n="colSession">Session</th>
+            <th data-k="sessionTitle" data-i18n="colSession">Session</th>
             <th data-k="governed" data-i18n="colMode">Mode</th>
             <th data-k="isSubagent" data-i18n="colRole">Role</th>
             <th data-k="calls" class="num" data-i18n="colCalls">Calls</th>
@@ -1170,8 +1280,8 @@ tbody tr:hover{background:rgba(148,163,184,.06)}
             <th data-k="peakPromptTokens" class="num" data-i18n="colPeak">Peak Prompt</th>
             <th data-k="cacheHitRate" class="num" data-i18n="colCache">Cache Hit %</th>
             <th data-k="spillReReads" class="num" data-i18n="colReread">Re-read</th>
-            <th data-k="compoundedTokensSaved" class="num" data-i18n="colSaved">Saved Tok</th>
-            <th data-k="estCostCny" class="num" data-i18n="colCost">Est. ¥</th>
+            <th data-k="compoundedTokensSaved" class="num" data-i18n="colSaved">Saved</th>
+            <th data-k="estCostCny" class="num" data-i18n="colCost">Actual Spend</th>
           </tr>
         </thead>
         <tbody id="tbody"></tbody>
@@ -1196,9 +1306,9 @@ const I18N = {
     title: 'dsh-token-governor — Token 治理与 BI 节省看板',
     btnTheme: '切换深/浅色', btnCsv: '导出 CSV', btnJson: '导出 JSON', langBtn: 'EN',
     kpiAvg: '单次调用均耗（治理前 → 后）', kpiP90: 'P90 上下文峰值窗口',
-    kpiCache: 'KV 前缀缓存命中率', kpiSaved: '复利节省 Token 与估算价值',
+    kpiCache: 'KV 前缀缓存命中率', kpiSaved: '累计复利节省（Token / 金额）',
     baseline: '基线', baselineP90: '基线 P90', delta: '变化', shift: '变动',
-    estSaved: '预计节省', totalSpend: '历史总估算',
+    estSaved: '已省', totalSpend: '累计实耗花费',
     healthSpill: '落盘回读率', healthHealthy: '健康', healthRelaxed: '已自适应放宽', autoRelax: '次自动放宽',
     healthSubagent: '子代理占比', healthDays: '活跃天数', healthTotalTok: '累计总消耗',
     trendTitle: '每日单次均耗与 KV 缓存命中趋势（近 30 天）',
@@ -1207,17 +1317,21 @@ const I18N = {
     mechInline: '大输出语义切片落盘（tools/post-execute）', mechCompact: '高水位早期压缩（agent/pre-step）',
     mechPrune: '旧工具结果零 LLM 裁剪', mechReason: '子代理推理强度分级（估算）',
     tableTitle: '高消耗会话明细（支持吸顶滚动与分页）',
-    searchPh: '按会话 ID 或工作区路径搜索…',
+    searchPh: '按会话名称 / 项目目录 / ID 搜索…',
     optAll: '全部会话', optGov: '仅已治理', optBase: '仅基线', optSub: '仅子代理', optRoot: '仅主会话',
-    colDate: '日期', colSession: '会话 ID', colMode: '状态', colRole: '角色',
+    colDate: '最近活动', colSession: '会话名称', colMode: '状态', colRole: '角色',
     colCalls: '调用', colTotal: '总 Token', colAvg: '均耗/次', colPeak: '峰值',
-    colCache: '缓存%', colReread: '回读', colSaved: '节省', colCost: '估算费用',
+    colCache: '缓存%', colReread: '回读', colSaved: '已节省', colCost: '实耗费用',
+    savePrefix: '省', spendPrefix: '耗',
+    rereadTip: '落盘后模型回读次数 / 落盘总次数（越低说明切片摘要越精准）',
+    spendTip: (cny, usd) => '本会话实际 API 估算花费：¥' + cny + ' ($' + usd + ')',
+    savedTip: (tok, cny, usd) => '本会话插件拦截节省：' + tok + ' tok，约省 ¥' + cny + ' ($' + usd + ')',
     badgeGov: '已治理', badgeBase: '基线', badgeSub: '子代理', badgeRoot: '主会话',
     pgFirst: '首页', pgPrev: '上一页', pgNext: '下一页', pgLast: '末页',
     empty: '暂无匹配的会话记录。',
     perPage: (n) => '每页 ' + n + ' 条',
     heroSub: (r) => '生成于 ' + fmtLocalTime(r.generatedAt) + ' · 扫描 ' + fmt(r.scannedFiles) + ' 份日志（' + fmt(r.overall.sessions) + ' 个活跃会话，' + fmt(r.overall.calls) + ' 次调用）· 账本 ' + fmt(r.ledgerSessions) + ' 会话',
-    pricingNote: (p) => '参考单价：未命中 $' + p.uncachedInputPerM + '/M · 缓存命中 $' + p.cacheReadPerM + '/M · 输出 $' + p.outputPerM + '/M（1 USD = ¥' + p.usdToCnyRate + '）。',
+    pricingNote: (p) => '参考单价：未命中 $' + p.uncachedInputPerM + '/M · 缓存命中 $' + p.cacheReadPerM + '/M · 输出 $' + p.outputPerM + '/M（1 USD = ¥' + p.usdToCnyRate + '）。绿字「省」= 插件拦截节省估算；灰字「耗」= 该会话实际消耗估算。',
     pageInfo: (p, ps, tot, a, b) => '第 ' + p + ' / ' + ps + ' 页 · 共 ' + tot + ' 条（展示 ' + a + '–' + b + '）',
     rowCount: (n) => '匹配 ' + n + ' 条会话',
   },
@@ -1225,9 +1339,9 @@ const I18N = {
     title: 'dsh-token-governor — Token Governance & BI Savings Report',
     btnTheme: 'Toggle Theme', btnCsv: 'Export CSV', btnJson: 'Export JSON', langBtn: '中文',
     kpiAvg: 'Avg Tokens / Call (Before → After)', kpiP90: 'P90 Peak Context Window',
-    kpiCache: 'KV Prefix Cache Hit Rate', kpiSaved: 'Compounded Tokens Saved & Est. Value',
+    kpiCache: 'KV Prefix Cache Hit Rate', kpiSaved: 'Cumulative Savings (Tokens & Value)',
     baseline: 'Baseline', baselineP90: 'Baseline P90', delta: 'Delta', shift: 'Shift',
-    estSaved: 'Est. saved', totalSpend: 'Total spend',
+    estSaved: 'Saved', totalSpend: 'Actual spend',
     healthSpill: 'Spill Re-read Rate', healthHealthy: 'Healthy', healthRelaxed: 'Auto-Relaxed', autoRelax: 'auto-relaxed',
     healthSubagent: 'Subagent Share', healthDays: 'Active Days', healthTotalTok: 'Total Tokens',
     trendTitle: 'Daily Avg Tokens / Call & KV Cache Hit Trend (Last 30 Days)',
@@ -1236,17 +1350,21 @@ const I18N = {
     mechInline: 'Inline Tool-Result Slicing (tools/post-execute)', mechCompact: 'Proactive Prefix Compaction (agent/pre-step)',
     mechPrune: 'Deterministic Tool-Result Prune (zero-LLM)', mechReason: 'Subagent Reasoning Effort Tiering (est.)',
     tableTitle: 'Top Sessions Drill-Down (Paginated & Sticky Scroll)',
-    searchPh: 'Filter by session ID or workspace...',
+    searchPh: 'Search session title, project, or ID...',
     optAll: 'All Sessions', optGov: 'Governed Only', optBase: 'Baseline Only', optSub: 'Subagents Only', optRoot: 'Root Only',
-    colDate: 'Date', colSession: 'Session', colMode: 'Mode', colRole: 'Role',
+    colDate: 'Last Active', colSession: 'Session Name', colMode: 'Mode', colRole: 'Role',
     colCalls: 'Calls', colTotal: 'Total Tok', colAvg: 'Avg Tok/Call', colPeak: 'Peak Prompt',
-    colCache: 'Cache Hit %', colReread: 'Re-read', colSaved: 'Saved Tok', colCost: 'Est. ¥',
+    colCache: 'Cache Hit %', colReread: 'Re-read', colSaved: 'Saved', colCost: 'Actual Spend',
+    savePrefix: 'Save', spendPrefix: 'Spend',
+    rereadTip: 'Spill re-reads / total spilled tool outputs (lower means summaries stayed self-sufficient)',
+    spendTip: (cny, usd) => 'Actual est. API spend for this session: ¥' + cny + ' ($' + usd + ')',
+    savedTip: (tok, cny, usd) => 'Est. savings from governor in this session: ' + tok + ' tok (¥' + cny + ' / $' + usd + ')',
     badgeGov: 'Governed', badgeBase: 'Baseline', badgeSub: 'Subagent', badgeRoot: 'Root',
     pgFirst: 'First', pgPrev: 'Prev', pgNext: 'Next', pgLast: 'Last',
     empty: 'No matching sessions.',
     perPage: (n) => n + ' / page',
     heroSub: (r) => 'Generated ' + fmtLocalTime(r.generatedAt) + ' · Scanned ' + fmt(r.scannedFiles) + ' session logs (' + fmt(r.overall.sessions) + ' active, ' + fmt(r.overall.calls) + ' LLM calls) · Ledger sessions: ' + fmt(r.ledgerSessions),
-    pricingNote: (p) => 'Reference pricing: $' + p.uncachedInputPerM + '/M uncached in · $' + p.cacheReadPerM + '/M cache read · $' + p.outputPerM + '/M out (1 USD = ¥' + p.usdToCnyRate + ').',
+    pricingNote: (p) => 'Ref. pricing: $' + p.uncachedInputPerM + '/M uncached in · $' + p.cacheReadPerM + '/M cache read · $' + p.outputPerM + '/M out (1 USD = ¥' + p.usdToCnyRate + '). Green "Save" = est. governor savings; Neutral "Spend" = actual est. session API cost.',
     pageInfo: (p, ps, tot, a, b) => 'Page ' + p + ' of ' + ps + ' · ' + tot + ' sessions (showing ' + a + '–' + b + ')',
     rowCount: (n) => n + ' session(s) matched',
   },
@@ -1322,7 +1440,7 @@ function renderTable(){
     if (m === 'baseline' && r.governed) return false;
     if (m === 'subagent' && !r.isSubagent) return false;
     if (m === 'root' && r.isSubagent) return false;
-    if (q && !(r.sessionId.toLowerCase().includes(q) || r.workspace.toLowerCase().includes(q))) return false;
+    if (q && !(String(r.sessionTitle || '').toLowerCase().includes(q) || r.sessionId.toLowerCase().includes(q) || r.workspace.toLowerCase().includes(q))) return false;
     return true;
   }).sort((a,b) => {
     const va = a[sortKey], vb = b[sortKey];
@@ -1343,20 +1461,38 @@ function renderTable(){
     tbody.innerHTML = '<tr><td colspan="12" class="empty">' + esc(d.empty) + '</td></tr>';
     return;
   }
-  tbody.innerHTML = slice.map(r => '<tr>'
-    + '<td title="' + esc(fmtLocalTime(r.timestampMs)) + '">' + esc(r.timestampMs > 0 ? fmtLocalTime(r.timestampMs) : r.date) + '</td>'
-    + '<td title="' + esc(r.sessionId + (r.workspace ? ' (' + r.workspace + ')' : '')) + '">' + esc(r.sessionId.slice(0, 28)) + (r.sessionId.length > 28 ? '…' : '') + '</td>'
-    + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + esc(r.governed ? d.badgeGov : d.badgeBase) + '</span></td>'
-    + '<td>' + esc(r.isSubagent ? d.badgeSub : d.badgeRoot) + '</td>'
-    + '<td class="num">' + fmt(r.calls) + '</td>'
-    + '<td class="num">' + fmt(r.totalTokens) + '</td>'
-    + '<td class="num">' + fmt(r.avgTokensPerCall) + '</td>'
-    + '<td class="num">' + fmt(r.peakPromptTokens) + '</td>'
-    + '<td class="num">' + r.cacheHitRate.toFixed(1) + '%</td>'
-    + '<td class="num">' + (r.spillReReads || 0) + '/' + (r.spilledResults || 0) + '</td>'
-    + '<td class="num">' + fmt(r.compoundedTokensSaved) + '</td>'
-    + '<td class="num">¥' + r.estCostCny.toFixed(2) + '</td>'
-    + '</tr>').join('');
+  const wsBase = (w) => { const p = String(w || '').split(/[\\/]+/).filter(Boolean); return p.length ? p[p.length - 1] : ''; };
+  const shortSid = (id) => String(id || '').replace(/^session-/, '').slice(0, 8);
+  const fmtC = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n || 0));
+  tbody.innerHTML = slice.map(r => {
+    const title = r.sessionTitle || r.sessionId;
+    const subMeta = [wsBase(r.workspace), shortSid(r.sessionId)].filter(Boolean).join(' · ');
+    const fullTip = [title, r.workspace, r.sessionId].filter(Boolean).join(' · ');
+    const savedTok = Number(r.compoundedTokensSaved || 0);
+    const savedCnyVal = Number(r.estSavedCny || 0);
+    const savedCny = savedCnyVal.toFixed(2);
+    const savedCnyDisp = savedCnyVal > 0 ? '¥' + savedCny : '<¥0.01';
+    const savedUsd = Number(r.estSavedUsd || 0).toFixed(4);
+    const costCny = Number(r.estCostCny || 0).toFixed(2);
+    const costUsd = Number(r.estCostUsd || 0).toFixed(4);
+    const savedCell = savedTok > 0
+      ? '<td class="num" title="' + esc(d.savedTip(fmt(savedTok), savedCny, savedUsd)) + '"><div class="amt-saved">' + esc(d.savePrefix) + ' ' + esc(fmtC(savedTok)) + '</div><div class="amt-saved-sub">' + esc(d.savePrefix) + ' ' + savedCnyDisp + '</div></td>'
+      : '<td class="num" style="color:var(--muted)">—</td>';
+    return '<tr>'
+      + '<td title="' + esc(fmtLocalTime(r.timestampMs)) + '">' + esc(r.timestampMs > 0 ? fmtLocalTime(r.timestampMs) : r.date) + '</td>'
+      + '<td class="sess-cell" title="' + esc(fullTip) + '"><div class="sess-title">' + esc(title) + '</div><div class="sess-meta">' + esc(subMeta) + '</div></td>'
+      + '<td><span class="badge ' + (r.governed ? 'badge-good' : 'badge-info') + '">' + esc(r.governed ? d.badgeGov : d.badgeBase) + '</span></td>'
+      + '<td>' + esc(r.isSubagent ? d.badgeSub : d.badgeRoot) + '</td>'
+      + '<td class="num">' + fmt(r.calls) + '</td>'
+      + '<td class="num">' + fmt(r.totalTokens) + '</td>'
+      + '<td class="num">' + fmt(r.avgTokensPerCall) + '</td>'
+      + '<td class="num">' + fmt(r.peakPromptTokens) + '</td>'
+      + '<td class="num">' + r.cacheHitRate.toFixed(1) + '%</td>'
+      + '<td class="num" title="' + esc(d.rereadTip) + '">' + (r.spillReReads || 0) + '/' + (r.spilledResults || 0) + '</td>'
+      + savedCell
+      + '<td class="num amt-spend" title="' + esc(d.spendTip(costCny, costUsd)) + '">' + esc(d.spendPrefix) + ' ¥' + costCny + '</td>'
+      + '</tr>';
+  }).join('');
 }
 document.querySelectorAll('th[data-k]').forEach(th => th.addEventListener('click', () => {
   const k = th.getAttribute('data-k');
@@ -1391,7 +1527,7 @@ function download(name, mime, text){
 }
 document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json', JSON.stringify(REPORT, null, 2)));
 document.getElementById('btn-csv').addEventListener('click', () => {
-  const cols = ['sessionId','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','compoundedTokensSaved','estCostUsd','estCostCny'];
+  const cols = ['sessionId','sessionTitle','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','compoundedTokensSaved','estSavedUsd','estSavedCny','estCostUsd','estCostCny'];
   const csv = [cols.join(',')].concat(REPORT.topSessions.map(r => cols.map(c => {
     let s = String(r[c] ?? '');
     if (/^[\\t\\r\\n]|^\\s*[=+\\-@]/.test(s)) s = "'" + s;

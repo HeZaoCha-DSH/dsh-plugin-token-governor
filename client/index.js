@@ -29,12 +29,12 @@ window.__ModuleLoader__.load({
         kpiAvg: '单次调用均耗（治理前 → 后）',
         kpiP90: 'P90 上下文峰值窗口',
         kpiCache: 'KV 前缀缓存命中率',
-        kpiSaved: '复利节省 Token 与估算价值',
+        kpiSaved: '累计复利节省（Token / 金额）',
         baseline: '基线',
         delta: '变化',
         shift: '变动',
-        estSaved: '预计节省',
-        totalSpend: '历史总估算',
+        estSaved: '已省',
+        totalSpend: '累计实耗花费',
         healthSpill: '落盘回读率',
         healthHealthy: '健康',
         healthRelaxed: '已自适应放宽',
@@ -53,7 +53,7 @@ window.__ModuleLoader__.load({
         mechCompact: '高水位早期压缩',
         mechReason: '子代理推理强度分级',
         tableTitle: '高消耗会话明细（支持吸顶滚动与分页）',
-        searchPlaceholder: '搜索会话 ID / 工作区路径…',
+        searchPlaceholder: '搜索会话名称 / 项目目录 / ID…',
         filterAll: '全部状态',
         filterGov: '仅已治理',
         filterBase: '仅基线',
@@ -61,8 +61,8 @@ window.__ModuleLoader__.load({
         roleRoot: '主会话',
         roleSub: '子代理',
         perPage: '每页 {n} 条',
-        colSession: '会话 ID',
-        colDate: '日期',
+        colSession: '会话名称',
+        colDate: '最近活动',
         colStatus: '状态',
         colRole: '角色',
         colCalls: '调用',
@@ -71,8 +71,13 @@ window.__ModuleLoader__.load({
         colPeak: '峰值',
         colCache: '缓存%',
         colReread: '回读',
-        colSaved: '节省',
-        colCost: '估算费用',
+        colSaved: '已节省',
+        colCost: '实耗费用',
+        savePrefix: '省',
+        spendPrefix: '耗',
+        rereadTip: '落盘后模型回读次数 / 落盘总次数（越低说明切片摘要越精准）',
+        spendTip: '本会话实际 API 估算花费：¥{cny} (${usd})',
+        savedTip: '本会话插件拦截节省：{tok} tok，约省 ¥{cny} (${usd})',
         badgeGov: '已治理',
         badgeBase: '基线',
         badgeSub: '子代理',
@@ -83,7 +88,7 @@ window.__ModuleLoader__.load({
         prev: '上一页',
         next: '下一页',
         last: '末页',
-        pricingNote: '参考单价：未命中 ${uncached}/M · 缓存命中 ${cache}/M · 输出 ${out}/M（1 USD = ¥{rate}）',
+        pricingNote: '参考单价：未命中 ${uncached}/M · 缓存命中 ${cache}/M · 输出 ${out}/M（1 USD = ¥{rate}）。绿字「省」= 插件拦截节省估算；灰字「耗」= 该会话实际消耗估算。',
       },
       en: {
         navLabel: 'Token Governor',
@@ -101,12 +106,12 @@ window.__ModuleLoader__.load({
         kpiAvg: 'Avg Tokens / Call (Before → After)',
         kpiP90: 'P90 Peak Context Window',
         kpiCache: 'KV Prefix Cache Hit Rate',
-        kpiSaved: 'Compounded Tokens Saved & Value',
+        kpiSaved: 'Cumulative Savings (Tokens & Value)',
         baseline: 'Baseline',
         delta: 'Delta',
         shift: 'Shift',
-        estSaved: 'Est. saved',
-        totalSpend: 'Total spend',
+        estSaved: 'Saved',
+        totalSpend: 'Actual spend',
         healthSpill: 'Spill Re-read Rate',
         healthHealthy: 'Healthy',
         healthRelaxed: 'Auto-Relaxed',
@@ -125,7 +130,7 @@ window.__ModuleLoader__.load({
         mechCompact: 'Watermark Early Compaction',
         mechReason: 'Adaptive Reasoning Tiering',
         tableTitle: 'Top Sessions (Sticky Scroll & Paginated)',
-        searchPlaceholder: 'Search session ID or workspace…',
+        searchPlaceholder: 'Search session title, project, or ID…',
         filterAll: 'All status',
         filterGov: 'Governed only',
         filterBase: 'Baseline only',
@@ -133,8 +138,8 @@ window.__ModuleLoader__.load({
         roleRoot: 'Root only',
         roleSub: 'Subagent only',
         perPage: '{n} / page',
-        colSession: 'Session',
-        colDate: 'Date',
+        colSession: 'Session Name',
+        colDate: 'Last Active',
         colStatus: 'Status',
         colRole: 'Role',
         colCalls: 'Calls',
@@ -144,7 +149,12 @@ window.__ModuleLoader__.load({
         colCache: 'Cache%',
         colReread: 'Re-read',
         colSaved: 'Saved',
-        colCost: 'Est. Cost',
+        colCost: 'Actual Spend',
+        savePrefix: 'Save',
+        spendPrefix: 'Spend',
+        rereadTip: 'Spill re-reads / total spilled tool outputs (lower means summaries stayed self-sufficient)',
+        spendTip: 'Actual est. API spend for this session: ¥{cny} (${usd})',
+        savedTip: 'Est. savings from governor in this session: {tok} tok (¥{cny} / ${usd})',
         badgeGov: 'Governed',
         badgeBase: 'Baseline',
         badgeSub: 'Subagent',
@@ -155,7 +165,7 @@ window.__ModuleLoader__.load({
         prev: 'Prev',
         next: 'Next',
         last: 'Last',
-        pricingNote: 'Ref. pricing: ${uncached}/M uncached · ${cache}/M cache read · ${out}/M output (1 USD = ¥{rate})',
+        pricingNote: 'Ref. pricing: ${uncached}/M uncached · ${cache}/M cache read · ${out}/M output (1 USD = ¥{rate}). Green "Save" = est. governor savings; Neutral "Spend" = actual est. session API cost.',
       },
     }
 
@@ -264,9 +274,9 @@ window.__ModuleLoader__.load({
         // Fall back to client-side CSV serialization if offline.
       }
       const cols = [
-        'sessionId', 'date', 'governed', 'isSubagent', 'workspace', 'calls', 'totalTokens',
+        'sessionId', 'sessionTitle', 'date', 'governed', 'isSubagent', 'workspace', 'calls', 'totalTokens',
         'avgTokensPerCall', 'peakPromptTokens', 'cacheHitRate', 'spilledResults',
-        'spillReReads', 'adaptiveRelaxations', 'compoundedTokensSaved', 'estCostUsd', 'estCostCny',
+        'spillReReads', 'adaptiveRelaxations', 'compoundedTokensSaved', 'estSavedUsd', 'estSavedCny', 'estCostUsd', 'estCostCny',
       ]
       const rows = Array.isArray(report?.topSessions) ? report.topSessions : []
       const csv = [cols.join(',')]
@@ -314,6 +324,8 @@ window.__ModuleLoader__.load({
 .dsh-tg-table{width:100%;border-collapse:collapse}
 .dsh-tg-table thead th{position:sticky;top:0;z-index:2;background:${BG_ELEVATED};color:${TEXT_SEC};padding:8px 9px;border-bottom:1px solid ${STROKE};font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;user-select:none}
 .dsh-tg-table tbody td{padding:7px 9px;border-bottom:1px solid ${STROKE};font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums;color:${TEXT_PRI}}
+.dsh-tg-sess-title{font-weight:600;color:${TEXT_PRI};max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsh-tg-sess-meta{font-size:10.5px;color:${TEXT_MUT};max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
 .dsh-tg-table tbody tr:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(148,163,184,0.08))}
 @media (prefers-reduced-motion:reduce){.dsh-tg-btn,.dsh-tg-kpi{transition:none}}
 `
@@ -393,7 +405,7 @@ window.__ModuleLoader__.load({
             if (statusFilter === 'baseline' && r.governed) return false
             if (roleFilter === 'subagent' && !r.isSubagent) return false
             if (roleFilter === 'root' && r.isSubagent) return false
-            if (q && !`${r.sessionId} ${r.workspace || ''}`.toLowerCase().includes(q)) return false
+            if (q && !`${r.sessionTitle || ''} ${r.sessionId} ${r.workspace || ''}`.toLowerCase().includes(q)) return false
             return true
           })
           .sort((a, b) => {
@@ -503,7 +515,10 @@ window.__ModuleLoader__.load({
         kpiCard('avg', dict.kpiAvg, avgVal, `${dict.baseline}: ${fmtCompact(before.avgTokensPerCall)} · ${dict.delta}: ${fmtDelta(comp.avgTokensPerCallDeltaPct, '%')}`, ACCENT_GOOD),
         kpiCard('p90', dict.kpiP90, p90Val, `${dict.baseline}: ${fmtCompact(before.p90PeakPrompt)} · ${dict.delta}: ${fmtDelta(comp.p90PeakPromptDeltaPct, '%')}`, ACCENT_INFO),
         kpiCard('cache', dict.kpiCache, cacheVal, `${dict.baseline}: ${Number(before.cacheHitRate || 0).toFixed(1)}% · ${dict.shift}: ${fmtDelta(comp.cacheHitRateDeltaPp, 'pp')}`, ACCENT_WARN),
-        kpiCard('saved', dict.kpiSaved, savedVal, `${dict.estSaved}: ¥${Number(after.estSavedCny || 0).toFixed(2)} ($${Number(after.estSavedUsd || 0).toFixed(4)}) · ${dict.totalSpend}: ¥${Number(overall.estCostCny || 0).toFixed(2)}`, '#8b5cf6'),
+        kpiCard('saved', dict.kpiSaved, savedVal, h('span', null,
+          h('strong', { style: { color: ACCENT_GOOD } }, `${dict.estSaved} ¥${Number(after.estSavedCny || 0).toFixed(2)} ($${Number(after.estSavedUsd || 0).toFixed(4)})`),
+          ` · ${dict.totalSpend}: ¥${Number(overall.estCostCny || 0).toFixed(2)}`,
+        ), '#8b5cf6'),
       )
 
       const pill = (text, bg, fg) => h('span', { style: { display: 'inline-block', padding: '2px 7px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: bg, color: fg } }, text)
@@ -556,7 +571,7 @@ window.__ModuleLoader__.load({
       const tdStyle = (align) => ({ textAlign: align || 'left' })
 
       const cols = [
-        ['sessionId', dict.colSession, 'left'],
+        ['sessionTitle', dict.colSession, 'left'],
         ['date', dict.colDate, 'left'],
         ['governed', dict.colStatus, 'left'],
         ['isSubagent', dict.colRole, 'left'],
@@ -605,20 +620,43 @@ window.__ModuleLoader__.load({
             h('tbody', null,
               pageRows.length === 0
                 ? h('tr', null, h('td', { colSpan: cols.length, style: { padding: 20, textAlign: 'center', color: TEXT_MUT, fontSize: 12 } }, dict.emptyRows))
-                : pageRows.map((r) => h('tr', { key: r.sessionId },
-                    h('td', { style: tdStyle('left'), title: `${r.sessionId}${r.workspace ? ` (${r.workspace})` : ''}` }, r.sessionId.length > 26 ? `${r.sessionId.slice(0, 26)}…` : r.sessionId),
-                    h('td', { style: tdStyle('left'), title: fmtLocalDateTime(r.timestampMs) || r.date }, fmtLocalDateTime(r.timestampMs) || r.date),
-                    h('td', { style: tdStyle('left') }, r.governed ? pill(dict.badgeGov, 'rgba(16,185,129,0.16)', '#10b981') : pill(dict.badgeBase, 'rgba(59,130,246,0.16)', '#3b82f6')),
-                    h('td', { style: tdStyle('left') }, r.isSubagent ? dict.badgeSub : dict.badgeRoot),
-                    h('td', { style: tdStyle('right') }, (r.calls || 0).toLocaleString()),
-                    h('td', { style: tdStyle('right') }, fmtCompact(r.totalTokens)),
-                    h('td', { style: tdStyle('right') }, fmtCompact(r.avgTokensPerCall)),
-                    h('td', { style: tdStyle('right') }, fmtCompact(r.peakPromptTokens)),
-                    h('td', { style: tdStyle('right') }, `${Number(r.cacheHitRate || 0).toFixed(1)}%`),
-                    h('td', { style: tdStyle('right') }, `${r.spillReReads || 0}/${r.spilledResults || 0}`),
-                    h('td', { style: tdStyle('right') }, fmtCompact(r.compoundedTokensSaved || 0)),
-                    h('td', { style: tdStyle('right') }, `¥${Number(r.estCostCny || 0).toFixed(2)}`),
-                  )),
+                : pageRows.map((r) => {
+                    const wsParts = String(r.workspace || '').split(/[\\/]+/).filter(Boolean)
+                    const wsName = wsParts.length > 0 ? wsParts[wsParts.length - 1] : ''
+                    const shortSid = String(r.sessionId || '').replace(/^session-/, '').slice(0, 8)
+                    const sessTitle = r.sessionTitle || r.sessionId
+                    const sessMeta = [wsName, shortSid].filter(Boolean).join(' · ')
+                    const fullTip = [sessTitle, r.workspace, r.sessionId].filter(Boolean).join(' · ')
+                    const savedTok = Number(r.compoundedTokensSaved || 0)
+                    const savedCnyVal = Number(r.estSavedCny || 0)
+                    const savedCny = savedCnyVal.toFixed(2)
+                    const savedCnyDisp = savedCnyVal > 0 ? `¥${savedCny}` : '<¥0.01'
+                    const savedUsd = Number(r.estSavedUsd || 0).toFixed(4)
+                    const costCny = Number(r.estCostCny || 0).toFixed(2)
+                    const costUsd = Number(r.estCostUsd || 0).toFixed(4)
+                    return h('tr', { key: r.sessionId },
+                      h('td', { style: { ...tdStyle('left'), whiteSpace: 'normal' }, title: fullTip },
+                        h('div', { className: 'dsh-tg-sess-title' }, sessTitle),
+                        h('div', { className: 'dsh-tg-sess-meta' }, sessMeta),
+                      ),
+                      h('td', { style: tdStyle('left'), title: fmtLocalDateTime(r.timestampMs) || r.date }, fmtLocalDateTime(r.timestampMs) || r.date),
+                      h('td', { style: tdStyle('left') }, r.governed ? pill(dict.badgeGov, 'rgba(16,185,129,0.16)', '#10b981') : pill(dict.badgeBase, 'rgba(59,130,246,0.16)', '#3b82f6')),
+                      h('td', { style: tdStyle('left') }, r.isSubagent ? dict.badgeSub : dict.badgeRoot),
+                      h('td', { style: tdStyle('right') }, (r.calls || 0).toLocaleString()),
+                      h('td', { style: tdStyle('right') }, fmtCompact(r.totalTokens)),
+                      h('td', { style: tdStyle('right') }, fmtCompact(r.avgTokensPerCall)),
+                      h('td', { style: tdStyle('right') }, fmtCompact(r.peakPromptTokens)),
+                      h('td', { style: tdStyle('right') }, `${Number(r.cacheHitRate || 0).toFixed(1)}%`),
+                      h('td', { style: tdStyle('right'), title: dict.rereadTip }, `${r.spillReReads || 0}/${r.spilledResults || 0}`),
+                      savedTok > 0
+                        ? h('td', { style: tdStyle('right'), title: fmt(dict.savedTip, { tok: savedTok.toLocaleString(), cny: savedCny, usd: savedUsd }) },
+                            h('div', { style: { color: ACCENT_GOOD, fontWeight: 600 } }, `${dict.savePrefix} ${fmtCompact(savedTok)}`),
+                            h('div', { style: { fontSize: 10.5, color: ACCENT_GOOD, opacity: 0.85 } }, `${dict.savePrefix} ${savedCnyDisp}`),
+                          )
+                        : h('td', { style: { ...tdStyle('right'), color: TEXT_MUT } }, '—'),
+                      h('td', { style: { ...tdStyle('right'), color: TEXT_MUT }, title: fmt(dict.spendTip, { cny: costCny, usd: costUsd }) }, `${dict.spendPrefix} ¥${costCny}`),
+                    )
+                  }),
             ),
           ),
         ),
