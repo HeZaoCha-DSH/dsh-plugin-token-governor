@@ -452,7 +452,10 @@ window.__ModuleLoader__.load({
 
       const header = h('div', { style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
         h('div', null,
-          h('div', { style: { fontSize: 15, fontWeight: 700, letterSpacing: '-0.01em' } }, dict.title),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 15, fontWeight: 700, letterSpacing: '-0.01em' } },
+            h('span', null, dict.title),
+            report?.pluginVersion ? h('span', { style: { display: 'inline-block', padding: '1px 7px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: 'rgba(59,130,246,0.16)', color: ACCENT_INFO } }, `v${report.pluginVersion}`) : null,
+          ),
           report ? h('div', { style: { fontSize: 12, color: TEXT_MUT, marginTop: 2 } }, fmt(dict.subtitle, {
             files: (report.scannedFiles || 0).toLocaleString(),
             sessions: (report.overall?.sessions || 0).toLocaleString(),

@@ -22,6 +22,10 @@ export interface Config {
   toolResultHeadChars: number
   /** Trailing Unicode code points retained when slicing an oversized tool result. */
   toolResultTailChars: number
+  /** Dedicated inline Unicode char ceiling for `read` tool results before head+tail slicing & spill (0 disables). */
+  maxReadToolResultChars: number
+  /** Deduplicate identical re-reads of unmodified files (>=4K chars) within the same session. */
+  deduplicateReads: boolean
   /** Tool names exempted from post-execute inline slicing. */
   exemptTools: string[]
   /** Reasoning effort cap applied when a subagent requests max/xhigh ('inherit' leaves untouched). */
@@ -58,7 +62,7 @@ export interface Config {
   dashboardPageSize: number
 }
 
-export const DEFAULT_EXEMPT_TOOLS = ['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
+export const DEFAULT_EXEMPT_TOOLS = ['todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
 
 export const Config: Schema<Partial<Config>, Config> = Schema.object({
   enabled: Schema.boolean().default(true).description('启用会话上下文水位压缩、大输出落盘与推理分级治理。'),
@@ -69,6 +73,8 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   maxToolResultChars: Schema.natural().default(20_000).description('单次工具返回允许内联的最大 Unicode 字符数，超出将落盘并截断（0 为关闭）。'),
   toolResultHeadChars: Schema.natural().default(12_000).description('超大工具返回截断时保留的头部字符数。'),
   toolResultTailChars: Schema.natural().default(4_000).description('超大工具返回截断时保留的尾部字符数。'),
+  maxReadToolResultChars: Schema.natural().default(24_000).description('read 工具单次返回允许内联的最大 Unicode 字符数，超出将头尾切片并落盘提示按行精读（0 为不限）。'),
+  deduplicateReads: Schema.boolean().default(true).description('同一会话内重复 read 同一未变更大文件时自动折叠为轻量引用（编辑/写入/压缩后自动失效）。'),
   exemptTools: Schema.array(Schema.string()).default([...DEFAULT_EXEMPT_TOOLS]).description('免除单次返回长度截断的工具名称列表。'),
   subagentReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('medium').description('子代理请求 max/xhigh 推理强度时的降档上限（inherit 为不干预）。'),
   stepDownAfterSteps: Schema.natural().default(0).description('主会话单轮连续执行超过该步数后自动将 max 推理降档（默认 0 关闭以保持 request/header 前缀缓存稳定）。'),

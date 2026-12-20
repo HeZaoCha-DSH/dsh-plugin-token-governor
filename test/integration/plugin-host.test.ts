@@ -1075,4 +1075,93 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
     await fork.dispose()
   })
+
+  it('slices oversized read tool outputs, deduplicates repeated unmodified reads, and invalidates dedup cache on edit', async () => {
+    const saveText = vi.fn(async () => ({ locator: '/tmp/dsh-spill/read-1.txt' }))
+    const { ctx } = createMockHost({ spillStore: { saveText } })
+    const fork = ctx.plugin(governorPlugin, {
+      maxReadToolResultChars: 2_000,
+      deduplicateReads: true,
+      ledgerPath: 'off',
+    })
+    await fork.inertia
+    await new Promise((r) => setTimeout(r, 0))
+
+    const agent = makeAgent('sess-read-dedup')
+    const signal = new AbortController().signal
+
+    // 1. Oversized read (5,000 chars > 2,000 maxReadToolResultChars) is sliced & spilled
+    const bigFileText = `<path>C:\\repo\\src\\app.ts</path>\n${'const x = 1;\n'.repeat(400)}`
+    const firstRead = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-1', agent, signal, arguments: { path: 'C:\\repo\\src\\app.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: bigFileText }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(firstRead.kind).toBe('accept')
+    expect(saveText).toHaveBeenCalledTimes(1)
+    const firstText = ((firstRead as { content?: { text?: string }[] }).content?.[0]?.text) ?? ''
+    expect(firstText.length).toBeLessThan(bigFileText.length)
+
+    // 2. Identical second read of same file in same session is deduplicated without spilling again
+    const secondRead = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-2', agent, signal, arguments: { path: 'C:\\repo\\src\\app.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: bigFileText }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const secondText = ((secondRead as { content?: { text?: string }[] }).content?.[0]?.text) ?? ''
+    expect(secondText).toContain('duplicate read collapsed')
+    expect(saveText).toHaveBeenCalledTimes(1)
+
+    // 3. Edit to same file invalidates dedup cache -> next read is NOT collapsed as duplicate
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'edit', callId: 'ed-1', agent, signal, arguments: { path: 'C:\\repo\\src\\app.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: 'edited' }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const thirdRead = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-3', agent, signal, arguments: { path: 'C:\\repo\\src\\app.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: bigFileText }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const thirdText = ((thirdRead as { content?: { text?: string }[] }).content?.[0]?.text) ?? ''
+    expect(thirdText).not.toContain('duplicate read collapsed')
+    expect(saveText).toHaveBeenCalledTimes(2)
+
+    // 4. <path> tag fallback (no arguments object) + offset/limit range key + apply_patch full cache clear
+    const taggedFile = `<path>C:\\repo\\src\\tagged.ts</path>\n${'export const y = 2;\n'.repeat(250)}`
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-4', agent, signal } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: taggedFile }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const dupTagged = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-5', agent, signal } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: taggedFile }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(((dupTagged as { content?: { text?: string }[] }).content?.[0]?.text) ?? '').toContain('duplicate read collapsed')
+
+    // apply_patch clears entire session read cache
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'apply_patch', callId: 'ap-1', agent, signal, arguments: { patch: '***' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: 'patched' }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const afterPatch = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'rd-6', agent, signal, arguments: { path: 'C:\\repo\\src\\tagged.ts', offset: 1, limit: 100 } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: taggedFile }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(((afterPatch as { content?: { text?: string }[] }).content?.[0]?.text) ?? '').not.toContain('duplicate read collapsed')
+
+    await fork.dispose()
+  })
 })

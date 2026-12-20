@@ -46,6 +46,11 @@ export interface MinimalCompactionEngine {
     agent: MinimalCompactionAgent,
     signal?: AbortSignal,
   ): Promise<MinimalCompactionResult>
+  compactIfNeeded?(
+    agent: MinimalCompactionAgent,
+    trigger: 'pressure' | 'context-overflow',
+    signal: AbortSignal,
+  ): Promise<MinimalCompactionResult | null>
 }
 
 export interface CompactorDeps {
@@ -53,6 +58,8 @@ export interface CompactorDeps {
   toolResultPruner?: MinimalToolResultPruner | undefined
   compaction?: MinimalCompactionEngine | undefined
   warn?: ((msg: string) => void) | undefined
+  onSurfaceMutated?: (() => void) | undefined
+  onCompactionError?: ((err: unknown) => void) | undefined
 }
 
 export interface GovernCompactionOptions {
@@ -196,6 +203,114 @@ export async function selectBalancedPrefixSpan(
   }
 }
 
+const PRUNE_MIN_TOOL_CHARS = 1_500
+const PRUNE_MARKER = '[dsh-token-governor: pruned old tool output'
+const CHARS_PER_TOKEN_APPROX = 4
+
+function textLengthOfToolResult(event: SessionEvent): number {
+  const content = (event.data as { message?: { content?: readonly { type?: string; text?: string }[] } })?.message?.content
+  if (!Array.isArray(content)) return 0
+  let total = 0
+  for (const b of content) {
+    if (b?.type === 'text' && typeof b.text === 'string') {
+      if (b.text.startsWith(PRUNE_MARKER)) return 0
+      total += b.text.length
+    }
+  }
+  return total
+}
+
+/**
+ * Built-in deterministic zero-LLM old-tool-result pruner using DSH 0.3's official
+ * `compaction/prune` shadow-price + `tool/result` surface replace protocol.
+ * Runs when the host does not register an external `toolResultPruner` service.
+ */
+export async function pruneOldToolResultsBuiltIn(
+  session: Session,
+  nodes: readonly MinimalTokenNode[],
+  totalTokens: number,
+  targetTokens: number,
+  retainTokens: number,
+): Promise<number> {
+  if (nodes.length < 3 || typeof (session as { append?: unknown }).append !== 'function') return 0
+  const events = await session.readEvents()
+  const liveNodes = session.surface.nodes
+  if (liveNodes.length !== nodes.length) return 0
+
+  // Protect the recent tail (`retainTokens`) so active work and KV suffix stay intact.
+  let tailTokens = 0
+  let cutoffIdx = nodes.length - 1
+  while (cutoffIdx >= 0) {
+    tailTokens += nodes[cutoffIdx]!.tokens
+    cutoffIdx -= 1
+    if (tailTokens >= retainTokens) break
+  }
+  if (cutoffIdx < 0) return 0
+
+  let estRemaining = totalTokens
+  let charsRemoved = 0
+  const appendFn = (session as unknown as { append(inputs: readonly Record<string, unknown>[]): unknown }).append.bind(session)
+
+  for (let i = 0; i <= cutoffIdx; i += 1) {
+    if (targetTokens > 0 && estRemaining <= targetTokens) break
+    const node = nodes[i]!
+    const ev = lookupEventBySeq(events, node.seq)
+    if (ev === undefined || ev.type !== 'tool/result') continue
+    const origChars = textLengthOfToolResult(ev)
+    if (origChars < PRUNE_MIN_TOOL_CHARS) continue
+
+    const data = ev.data as {
+      turn?: number
+      step?: number
+      message?: {
+        role?: string
+        toolCallId?: string
+        source?: unknown
+        content?: readonly unknown[]
+      }
+    }
+    if (data?.message === undefined) continue
+
+    const approxRemovedTok = Math.max(1, Math.round(origChars / CHARS_PER_TOKEN_APPROX))
+    const stubText = `${PRUNE_MARKER} (${origChars.toLocaleString('en-US')} chars / ~${approxRemovedTok.toLocaleString('en-US')} tok removed at high context watermark; re-run tool if exact details are needed)]`
+    const saved = Math.max(0, origChars - stubText.length)
+    if (saved < 500) continue
+
+    const shadowedTokenCount = Math.max(1, node.tokens)
+    try {
+      appendFn([
+        {
+          type: 'compaction/prune',
+          data: {
+            shadowedRange: { start: node.seq, end: node.seq },
+            shadowedSeqs: [node.seq],
+            shadowedTokenCount,
+          },
+        },
+        {
+          type: 'tool/result',
+          surfaceOp: { op: 'replace', startSeq: node.seq, endSeq: node.seq },
+          sourceEventSeqs: [node.seq],
+          data: {
+            turn: data.turn ?? 0,
+            step: data.step ?? 0,
+            message: {
+              ...data.message,
+              content: [{ type: 'text', text: stubText }],
+            },
+          },
+        },
+      ])
+      charsRemoved += saved
+      estRemaining = Math.max(0, estRemaining - Math.round(saved / CHARS_PER_TOKEN_APPROX))
+    } catch {
+      // If host rejects surface replace on this session (e.g. read-only or concurrent write), stop pruning safely.
+      break
+    }
+  }
+  return charsRemoved
+}
+
 /**
  * Discrete hysteresis watermark controller run on `agent/pre-step` inside an open turn.
  * Performs ZERO surface mutations below `ceiling` (unless `forcePrune` was armed by `/token-guard prune`),
@@ -218,9 +333,10 @@ export async function governPreStepCompaction(
     stats.lastSurfaceTokens = measurement.totalTokens
   }
 
-  const overCeiling = ceiling > 0 && measurement !== undefined && measurement.totalTokens >= ceiling
+  const effectiveTokens = measurement?.totalTokens ?? stats.lastSurfaceTokens
+  const overCeiling = ceiling > 0 && effectiveTokens >= ceiling
   if ((!overCeiling && !forcePrune) || inFlightSessions.has(agent.session.id) || signal.aborted) {
-    return { measuredTokens: measurement?.totalTokens ?? 0, prunedChars: 0, compactedTokens: 0 }
+    return { measuredTokens: effectiveTokens, prunedChars: 0, compactedTokens: 0 }
   }
 
   inFlightSessions.add(agent.session.id)
@@ -236,7 +352,7 @@ export async function governPreStepCompaction(
   const generationKey = (): string => `${agent.session.seq}:${agent.session.surface.contentGeneration}`
 
   try {
-    // Stage 1: Deterministic open-turn tool-result pruning (zero LLM summary call).
+    // Stage 1a: External host toolResultPruner when available (zero LLM summary call).
     if (deps.toolResultPruner !== undefined) {
       try {
         const pruneRes = deps.toolResultPruner.pruneSession(agent.session)
@@ -245,10 +361,32 @@ export async function governPreStepCompaction(
           stats.proactivePrunes += 1
           stats.charsSavedPrune += prunedChars
           stats.activePrunedCharsSaved += prunedChars
+          deps.onSurfaceMutated?.()
           refreshMeasurement()
         }
       } catch (err) {
         deps.warn?.(`dsh-token-governor: toolResultPruner failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    // Stage 1b: Built-in zero-LLM old-tool-result pruner via DSH compaction/prune protocol
+    // when host has no external toolResultPruner or it yielded 0 chars.
+    if (prunedChars === 0 && measurement !== undefined && !signal.aborted) {
+      const targetTokens = forcePrune ? 0 : Math.max(retain, Math.floor(ceiling * 0.7))
+      const builtInChars = await pruneOldToolResultsBuiltIn(
+        agent.session,
+        measurement.nodes,
+        measurement.totalTokens,
+        targetTokens,
+        retain,
+      )
+      if (builtInChars > 0) {
+        prunedChars = builtInChars
+        stats.proactivePrunes += 1
+        stats.charsSavedPrune += prunedChars
+        stats.activePrunedCharsSaved += prunedChars
+        deps.onSurfaceMutated?.()
+        refreshMeasurement()
       }
     }
 
@@ -268,10 +406,30 @@ export async function governPreStepCompaction(
             stats.proactiveCompactions += 1
             stats.tokensCompacted += compactedTokens
             stats.activeCompactedTokens += compactedTokens
+            deps.onSurfaceMutated?.()
             refreshMeasurement()
             options?.checkedGenerations?.set(agent.session, generationKey())
           } catch (err) {
+            deps.onCompactionError?.(err)
             deps.warn?.(`dsh-token-governor: compactRegion failed: ${err instanceof Error ? err.message : String(err)}`)
+            // Fallback to host pressure policy if compactRegion rejected the explicit span.
+            if (typeof deps.compaction.compactIfNeeded === 'function' && !signal.aborted) {
+              try {
+                const fb = await deps.compaction.compactIfNeeded(agent, 'pressure', signal)
+                if (fb !== null && fb.shadowedTokenCount > 0) {
+                  compactedTokens = fb.shadowedTokenCount
+                  stats.proactiveCompactions += 1
+                  stats.tokensCompacted += compactedTokens
+                  stats.activeCompactedTokens += compactedTokens
+                  deps.onSurfaceMutated?.()
+                  refreshMeasurement()
+                  options?.checkedGenerations?.set(agent.session, generationKey())
+                }
+              } catch (fbErr) {
+                deps.onCompactionError?.(fbErr)
+                deps.warn?.(`dsh-token-governor: compactIfNeeded fallback failed: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`)
+              }
+            }
           }
         }
       }
@@ -281,7 +439,7 @@ export async function governPreStepCompaction(
   }
 
   return {
-    measuredTokens: measurement?.totalTokens ?? 0,
+    measuredTokens: measurement?.totalTokens ?? stats.lastSurfaceTokens,
     prunedChars,
     compactedTokens,
   }

@@ -172,6 +172,7 @@ export interface RenderBiHtmlOptions {
   readonly scriptNonce?: string | undefined
   readonly defaultLocale?: 'auto' | 'zh' | 'en' | undefined
   readonly pageSize?: number | undefined
+  readonly pluginVersion?: string | undefined
 }
 
 const scanSummaryCache = new Map<string, ScannedLogSummary | null>()
@@ -1114,6 +1115,10 @@ export function renderBiHtml(report: BiReport, options?: RenderBiHtmlOptions): s
       : ''
   const defaultLocale = options?.defaultLocale ?? 'auto'
   const defaultPageSize = Math.min(100, Math.max(5, Math.round(options?.pageSize ?? 20)))
+  const versionBadge =
+    options?.pluginVersion !== undefined && options.pluginVersion.length > 0
+      ? ` <span class="badge badge-info" style="vertical-align:middle;margin-left:6px">v${escapeHtml(options.pluginVersion)}</span>`
+      : ''
   const subShare =
     report.overall.sessions > 0
       ? ((report.overall.subagentSessions / report.overall.sessions) * 100).toFixed(1)
@@ -1186,7 +1191,7 @@ tbody tr:hover{background:rgba(148,163,184,.06)}
 <div class="wrap">
   <header class="hero">
     <div>
-      <h1 data-i18n="title">dsh-token-governor — Token Governance &amp; BI Savings Report</h1>
+      <h1><span data-i18n="title">dsh-token-governor — Token Governance &amp; BI Savings Report</span>${versionBadge}</h1>
       <div class="sub" id="hero-sub">Generated ${escapeHtml(report.generatedAt)} · Scanned ${report.scannedFiles.toLocaleString('en-US')} session logs (${report.overall.sessions.toLocaleString('en-US')} active, ${report.overall.calls.toLocaleString('en-US')} LLM calls) · Ledger sessions: ${report.ledgerSessions.toLocaleString('en-US')}</div>
     </div>
     <div class="actions">

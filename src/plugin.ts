@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
@@ -91,6 +92,20 @@ interface StepDownRestoreState {
 }
 
 export const name = 'context-governor'
+
+const PLUGIN_VERSION: string = (() => {
+  try {
+    const raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+    const parsed = JSON.parse(raw) as { version?: unknown }
+    return typeof parsed.version === 'string' && parsed.version.length > 0 ? parsed.version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+})()
+
+const MIN_DEDUP_READ_CHARS = 4_000
+const MAX_READ_CACHE_PER_SESSION = 128
+const WRITE_MUTATION_TOOLS = new Set(['edit', 'write', 'apply_patch', 'multi_edit', 'replace_file_content'])
 
 const EFFORT_RANK: Readonly<Record<string, number>> = {
   off: 0,
@@ -253,6 +268,61 @@ export function apply(ctx: Context, config: Config): void {
   const sessionAgents = new WeakMap<Session, Agent>()
   const pendingSpills = new WeakMap<Session, Map<string, string>>()
   const toolSpillHealth = new Map<string, { spills: number; reReads: number; scale: number }>()
+  const sessionReadCache = new WeakMap<Session, Map<string, { hash: string; chars: number }>>()
+  let compactionErrors = 0
+
+  const extractReadKeyAndPath = (
+    exec: ToolExecution,
+    blocks: readonly { readonly type?: string; readonly text?: string }[],
+  ): { key: string; normPath: string } | null => {
+    const raw =
+      (exec as { arguments?: unknown; args?: unknown; input?: unknown }).arguments ??
+      (exec as { args?: unknown; input?: unknown }).args ??
+      (exec as { input?: unknown }).input
+    let filePath = ''
+    let range = ''
+    if (raw !== null && raw !== undefined && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>
+      const p = obj.file_path ?? obj.filePath ?? obj.path ?? obj.target_file ?? obj.AbsolutePath
+      if (typeof p === 'string' && p.trim().length > 0) filePath = p.trim()
+      const off = obj.offset ?? obj.start_line ?? obj.StartLine ?? ''
+      const lim = obj.limit ?? obj.end_line ?? obj.EndLine ?? ''
+      if (off !== '' || lim !== '') range = `:${String(off)}:${String(lim)}`
+    }
+    if (filePath.length === 0) {
+      for (const b of blocks) {
+        if (b?.type === 'text' && typeof b.text === 'string') {
+          const m = /<path>([^<\r\n]{1,512})<\/path>/u.exec(b.text.slice(0, 600))
+          if (m?.[1]) {
+            filePath = m[1].trim()
+            break
+          }
+        }
+      }
+    }
+    if (filePath.length === 0) return null
+    const normPath = filePath.replace(/\\/gu, '/').toLowerCase()
+    return { key: `${normPath}${range}`, normPath }
+  }
+
+  const invalidateReadCacheForWrite = (exec: ToolExecution): void => {
+    const session = exec.agent?.session
+    if (session === undefined) return
+    const cache = sessionReadCache.get(session)
+    if (cache === undefined || cache.size === 0) return
+    const argText = extractToolArgText(exec).toLowerCase()
+    if (exec.name === 'apply_patch' || argText.length === 0) {
+      cache.clear()
+      return
+    }
+    for (const key of Array.from(cache.keys())) {
+      const normPath = key.split(':')[0] ?? key
+      const base = normPath.split('/').pop() ?? ''
+      if (argText.includes(normPath) || (base.length >= 4 && argText.includes(base))) {
+        cache.delete(key)
+      }
+    }
+  }
 
   const extractToolArgText = (exec: ToolExecution): string => {
     const raw =
@@ -348,18 +418,17 @@ export function apply(ctx: Context, config: Config): void {
     return undefined
   })
 
-  // 2. Real-time oversized tool-result slicing & spill (tools/post-execute)
+  // 2. Real-time oversized tool-result slicing, read dedup & spill (tools/post-execute)
   ctx.on(
     'tools/post-execute',
     async (exec: ToolExecution, result: Readonly<ToolExecutionResult>, next: () => Promise<PostToolDecision>) => {
       const decision = await next()
       if (!config.enabled) return decision
       detectSpillReRead(exec)
-      if (
-        config.maxToolResultChars <= 0 ||
-        exec.parent !== undefined ||
-        exemptSet.has(exec.name)
-      ) {
+      if (WRITE_MUTATION_TOOLS.has(exec.name)) {
+        invalidateReadCacheForWrite(exec)
+      }
+      if (exec.parent !== undefined || exemptSet.has(exec.name)) {
         return decision
       }
       if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value') || decision.value !== undefined) {
@@ -367,13 +436,66 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const sourceBlocks = decision.content ?? result.content
-      const sessionId = exec.agent?.session.id
+      const session = exec.agent?.session
+      const sessionId = session?.id
+
+      // 2a. Same-session identical `read` deduplication (invalidated automatically on edit/write/prune/compaction).
+      if (exec.name === 'read' && config.deduplicateReads && session !== undefined) {
+        let joinedText = ''
+        let textOnly = true
+        for (const b of sourceBlocks) {
+          if (b.type === 'text') joinedText += b.text
+          else textOnly = false
+        }
+        if (textOnly && joinedText.length >= MIN_DEDUP_READ_CHARS) {
+          const target = extractReadKeyAndPath(exec, sourceBlocks)
+          if (target !== null) {
+            const hash = createHash('sha256').update(joinedText).digest('hex')
+            let cache = sessionReadCache.get(session)
+            if (cache === undefined) {
+              cache = new Map()
+              sessionReadCache.set(session, cache)
+            }
+            const prev = cache.get(target.key)
+            if (prev !== undefined && prev.hash === hash) {
+              const notice = `[dsh-token-governor: duplicate read collapsed — identical ${joinedText.length.toLocaleString('en-US')} chars of "${target.normPath}" already in current session context; no file changes detected]`
+              const saved = Math.max(0, joinedText.length - notice.length)
+              if (saved >= 1_000 && sessionId !== undefined) {
+                ledger.recordInlineSlice(sessionId, saved, false)
+                return {
+                  kind: 'accept',
+                  content: [{ type: 'text', text: notice }],
+                  ...(decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }),
+                }
+              }
+            }
+            if (cache.size >= MAX_READ_CACHE_PER_SESSION) {
+              cache.delete(cache.keys().next().value!)
+            }
+            cache.set(target.key, { hash, chars: joinedText.length })
+          }
+        }
+      }
+
+      // 2b. Tiered inline cap: dedicated cap for `read` (default 24K) vs general tools (default 20K).
+      const isRead = exec.name === 'read'
+      const baseMax = isRead ? config.maxReadToolResultChars : config.maxToolResultChars
+      if (baseMax <= 0) return decision
+
       const scale = toolSpillHealth.get(exec.name)?.scale ?? 1
+      const effMax = Math.round(baseMax * scale)
+      const effHead = isRead
+        ? Math.min(Math.round(effMax * 0.58), Math.max(1024, effMax - 2048))
+        : Math.round(config.toolResultHeadChars * scale)
+      const effTail = isRead
+        ? Math.min(Math.round(effMax * 0.25), Math.max(512, effMax - effHead - 512))
+        : Math.round(config.toolResultTailChars * scale)
+
       try {
         const outcome = await sliceToolResultContent(sourceBlocks, {
-          maxChars: Math.round(config.maxToolResultChars * scale),
-          headChars: Math.round(config.toolResultHeadChars * scale),
-          tailChars: Math.round(config.toolResultTailChars * scale),
+          maxChars: effMax,
+          headChars: effHead,
+          tailChars: effTail,
           toolName: exec.name,
           callId: String(exec.callId),
           sessionId,
@@ -386,8 +508,8 @@ export function apply(ctx: Context, config: Config): void {
         if (sessionId !== undefined) {
           ledger.recordInlineSlice(sessionId, outcome.charsSaved, outcome.spilled)
         }
-        if (outcome.spilled && outcome.spillLocator !== undefined && exec.agent?.session !== undefined) {
-          recordToolSpill(exec.agent.session, exec.name, outcome.spillLocator)
+        if (outcome.spilled && outcome.spillLocator !== undefined && session !== undefined) {
+          recordToolSpill(session, exec.name, outcome.spillLocator)
         }
 
         return {
@@ -450,6 +572,12 @@ export function apply(ctx: Context, config: Config): void {
           toolResultPruner: getPruner(),
           compaction: getCompaction(),
           warn: (msg) => logWarn(ctx, msg),
+          onSurfaceMutated: () => {
+            sessionReadCache.delete(agent.session)
+          },
+          onCompactionError: () => {
+            compactionErrors += 1
+          },
         },
         agent,
         config,
@@ -764,6 +892,16 @@ export function apply(ctx: Context, config: Config): void {
 
   const buildSummaryPayload = async () => ({
     ...(await loadLiveReport()),
+    pluginVersion: PLUGIN_VERSION,
+    runtimeDiagnostics: {
+      services: {
+        tokenMeter: Boolean(getTokenMeter()),
+        compaction: Boolean(getCompaction()),
+        toolResultPruner: Boolean(getPruner()),
+        spillStore: Boolean(getSpillStore()),
+      },
+      compactionErrors,
+    },
     uiConfig: {
       defaultLocale: config.dashboardDefaultLocale,
       pageSize: config.dashboardPageSize,
@@ -802,6 +940,7 @@ export function apply(ctx: Context, config: Config): void {
                     scriptNonce: nonce,
                     defaultLocale: config.dashboardDefaultLocale,
                     pageSize: config.dashboardPageSize,
+                    pluginVersion: PLUGIN_VERSION,
                   }),
                   {
                     status: 200,
@@ -944,6 +1083,7 @@ export function apply(ctx: Context, config: Config): void {
               scriptNonce: nonce,
               defaultLocale: config.dashboardDefaultLocale,
               pageSize: config.dashboardPageSize,
+              pluginVersion: PLUGIN_VERSION,
             }),
           )
         }),

@@ -5,6 +5,7 @@ import {
   effectiveBudgets,
   governPreStepCompaction,
   isSubagentSession,
+  pruneOldToolResultsBuiltIn,
   selectBalancedPrefixSpan,
 } from '../../src/compactor.js'
 import { TelemetryLedger } from '../../src/telemetry.js'
@@ -288,5 +289,157 @@ describe('Discrete watermark compactor & balanced span selection', () => {
       new AbortController().signal,
     )
     expect(warn).toHaveBeenCalledTimes(2)
+  })
+
+  it('prunes old oversized tool/result nodes via built-in compaction/prune protocol and falls back to compactIfNeeded when compactRegion fails', async () => {
+    const cfg = Config({ maxContextTokens: 100_000, retainRecentTokens: 20_000 })
+    const ledger = new TelemetryLedger()
+    const stats = ledger.getOrCreate('session-builtin-prune')
+    const bigText = 'X'.repeat(12_000)
+    const prunedEv = {
+      seq: seq(2),
+      time: 2,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', toolCallId: 'call_0', content: [{ type: 'text', text: '[dsh-token-governor: pruned old tool output (already)]' }] },
+      },
+    } as unknown as SessionEvent
+    const smallToolEv = {
+      seq: seq(3),
+      time: 3,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', toolCallId: 'call_s', content: [{ type: 'text', text: 'tiny' }] },
+      },
+    } as unknown as SessionEvent
+    const oldToolEv = {
+      seq: seq(4),
+      time: 4,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: bigText }] },
+      },
+    } as unknown as SessionEvent
+    const recentToolEv = {
+      seq: seq(6),
+      time: 6,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { role: 'tool', toolCallId: 'call_2', content: [{ type: 'text', text: bigText }] },
+      },
+    } as unknown as SessionEvent
+    const events = [
+      ev(0, 'system/message'),
+      ev(1, 'assistant/message', 3),
+      prunedEv,
+      smallToolEv,
+      oldToolEv,
+      ev(5, 'assistant/message', 1),
+      recentToolEv,
+    ]
+    const appendedBatches: unknown[] = []
+    const session = makeFakeSession(events, [0])
+    ;(session as unknown as { append: (inputs: readonly unknown[]) => unknown[] }).append = vi.fn((inputs: readonly unknown[]) => {
+      appendedBatches.push(inputs)
+      return []
+    })
+
+    let currentTotal = 120_000
+    const tokenMeter = {
+      measure: vi.fn(() => ({
+        totalTokens: currentTotal,
+        nodes: [
+          { seq: seq(0), tokens: 5_000 },
+          { seq: seq(1), tokens: 2_000 },
+          { seq: seq(2), tokens: 1_000 },
+          { seq: seq(3), tokens: 1_000 },
+          { seq: seq(4), tokens: 60_000 },
+          { seq: seq(5), tokens: 21_000 },
+          { seq: seq(6), tokens: 30_000 },
+        ],
+      })),
+    }
+    const onSurfaceMutated = vi.fn()
+    const onCompactionError = vi.fn()
+    const compaction = {
+      compactRegion: vi.fn(async () => {
+        throw new Error('span rejected')
+      }),
+      compactIfNeeded: vi.fn(async () => {
+        currentTotal = 40_000
+        return { shadowedTokenCount: 55_000 }
+      }),
+    }
+
+    // No external toolResultPruner -> Stage 1b built-in pruner skips prunedEv & smallToolEv, prunes oldToolEv (seq 4),
+    // protects recentToolEv (seq 6), then Stage 2 falls back to compactIfNeeded when compactRegion throws!
+    const res = await governPreStepCompaction(
+      { tokenMeter, compaction, onSurfaceMutated, onCompactionError },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+    )
+
+    expect(appendedBatches.length).toBe(1)
+    const batch = appendedBatches[0] as { type: string; surfaceOp?: { op: string; startSeq: number; endSeq: number } }[]
+    expect(batch[0]?.type).toBe('compaction/prune')
+    expect(batch[1]?.type).toBe('tool/result')
+    expect(batch[1]?.surfaceOp).toEqual({ op: 'replace', startSeq: 4, endSeq: 4 })
+    expect(res.prunedChars).toBeGreaterThan(10_000)
+    expect(res.compactedTokens).toBe(55_000)
+    expect(onSurfaceMutated).toHaveBeenCalled()
+    expect(onCompactionError).toHaveBeenCalledTimes(1)
+    expect(compaction.compactIfNeeded).toHaveBeenCalledWith(expect.anything(), 'pressure', expect.anything())
+
+    // Also cover append throw and compactIfNeeded throw containment
+    currentTotal = 130_000
+    ;(session as unknown as { append: ReturnType<typeof vi.fn> }).append.mockImplementationOnce(() => {
+      throw new Error('readonly session')
+    })
+    compaction.compactIfNeeded.mockRejectedValueOnce(new Error('fallback failed'))
+    const warn = vi.fn()
+    const res2 = await governPreStepCompaction(
+      { tokenMeter, compaction, warn, onCompactionError },
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+    )
+    expect(res2.prunedChars).toBe(0)
+    expect(res2.compactedTokens).toBe(0)
+    expect(warn).toHaveBeenCalled()
+
+    // Direct guard branches on pruneOldToolResultsBuiltIn: short node list, stale length, retain-all, & already below targetTokens
+    expect(await pruneOldToolResultsBuiltIn(session, [{ seq: seq(0), tokens: 100 }], 100, 50, 20)).toBe(0)
+    expect(await pruneOldToolResultsBuiltIn(session, [{ seq: seq(0), tokens: 100 }, { seq: seq(1), tokens: 100 }, { seq: seq(2), tokens: 100 }], 300, 50, 20)).toBe(0)
+    expect(
+      await pruneOldToolResultsBuiltIn(
+        session,
+        events.map((e) => ({ seq: e.seq, tokens: 100 })),
+        700,
+        100,
+        999_999,
+      ),
+    ).toBe(0)
+    expect(
+      await pruneOldToolResultsBuiltIn(
+        session,
+        events.map((e) => ({ seq: e.seq, tokens: 100 })),
+        500,
+        1000,
+        100,
+      ),
+    ).toBe(0)
   })
 })
