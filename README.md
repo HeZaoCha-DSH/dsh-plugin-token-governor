@@ -1,8 +1,19 @@
 # dsh-token-governor
 
-Open-source session context ceiling, oversized tool-result spill, adaptive reasoning tiering, and KV cache-drop governance plugin for **DeepSeek Harness (DSH) 0.3**.
+[![npm version](https://img.shields.io/npm/v/dsh-token-governor.svg)](https://www.npmjs.com/package/dsh-token-governor)
+[![GitHub Repo](https://img.shields.io/badge/GitHub-HeZaoCha%2Fdsh--plugin--token--governor-181717?logo=github)](https://github.com/HeZaoCha/dsh-plugin-token-governor)
+[![CNB Mirror](https://img.shields.io/badge/CNB%20%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E4%BB%93-context--governor-0052D9)](https://cnb.cool/he.zaocha/Harness-Agent/context-governor)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
 
-面向 **DeepSeek Harness (DSH) 0.3** 的开源会话上下文与省 Token 治理插件：**零额外模型工具 Schema 开销（0 Prompt Token 膨胀）**，跨平台纯 TypeScript ESM 实现。
+> **双仓同步开源 / Dual-Repository Open Source**
+> - **GitHub (Global)**: https://github.com/HeZaoCha/dsh-plugin-token-governor
+> - **CNB (国内高速镜像 & CI/CD)**: https://cnb.cool/he.zaocha/Harness-Agent/context-governor
+> - **npm Package**: https://www.npmjs.com/package/dsh-token-governor
+> - **DSH Plugin Market**: https://cnb.cool/he.zaocha/Harness-Agent/dsh-plugin-market
+
+Open-source session context ceiling, semantic tool-result slicing & `read` deduplication, zero-LLM pruning, adaptive reasoning tiering, and built-in bilingual BI savings dashboard for **DeepSeek Harness (DSH) 0.3**.
+
+面向 **DeepSeek Harness (DSH) 0.3** 的开源会话上下文与省 Token 治理插件：**零额外模型工具 Schema 开销（0 Prompt Token 膨胀）**，内置中英双语设置面板 BI 看板，跨平台纯 TypeScript ESM 实现。
 
 ## Why `dsh-token-governor`?
 

@@ -170,4 +170,16 @@ main:
             title: "$CNB_BRANCH"
             descriptionFromFile: LATEST_CHANGELOG.md
             latest: true
+        - name: sync release branch and tag to GitHub mirror (idempotent)
+          imports:
+            - https://cnb.cool/he.zaocha/Harness-Agent/secrets/-/blob/main/npm.yml
+          script: |
+            set -eu
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "GITHUB_TOKEN not set in secrets/npm.yml — skipping automatic GitHub mirror sync."
+              exit 0
+            fi
+            GH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/HeZaoCha/dsh-plugin-token-governor.git"
+            git push "$GH_URL" "HEAD:refs/heads/main" "refs/tags/${CNB_BRANCH}" --force-with-lease || git push "$GH_URL" "refs/tags/${CNB_BRANCH}"
+            echo "Synced ${CNB_BRANCH} to https://github.com/HeZaoCha/dsh-plugin-token-governor"
   api_trigger_publish: *release-pipelines
