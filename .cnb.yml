@@ -179,7 +179,7 @@ main:
               echo "GITHUB_TOKEN not set in secrets/npm.yml — skipping automatic GitHub mirror sync."
               exit 0
             fi
-            GH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/HeZaoCha/dsh-plugin-token-governor.git"
+            GH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
             git push "$GH_URL" "HEAD:refs/heads/main" "refs/tags/${CNB_BRANCH}" --force-with-lease || git push "$GH_URL" "refs/tags/${CNB_BRANCH}"
-            echo "Synced ${CNB_BRANCH} to https://github.com/HeZaoCha/dsh-plugin-token-governor"
+            echo "Synced ${CNB_BRANCH} to https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor"
   api_trigger_publish: *release-pipelines

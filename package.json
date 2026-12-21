@@ -8,11 +8,11 @@
   "author": "HeZaoCha",
   "repository": {
     "type": "git",
-    "url": "https://github.com/HeZaoCha/dsh-plugin-token-governor.git"
+    "url": "https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
   },
   "homepage": "https://cnb.cool/he.zaocha/Harness-Agent/context-governor",
   "bugs": {
-    "url": "https://github.com/HeZaoCha/dsh-plugin-token-governor/issues"
+    "url": "https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor/issues"
   },
   "publishConfig": {
     "registry": "https://npm.cnb.cool/he.zaocha/Harness-Agent/Plugins/plugins/-/packages/",
