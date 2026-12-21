@@ -276,6 +276,7 @@ describe('Unicode code-point slicer & spill integration', () => {
     const sanitized = sanitizeInlineLabel(labelWithEmoji, 10)
     expect(hasLoneSurrogate(sanitized)).toBe(false)
     expect(sanitized).toBe('a'.repeat(9))
+    expect(sanitizeInlineLabel('ok🚀yes', 16)).toBe('ok🚀yes')
 
     // 2. CRLF lines + ANSI CSI color codes near head/tail boundaries must not leave bare '\r' or split '\x1b['.
     const lines = Array.from({ length: 60 }, (_, i) => `\x1b[32mLINE-${String(i + 1).padStart(2, '0')}: 中文内容 ${'x'.repeat(28)}\x1b[0m`)
@@ -303,5 +304,35 @@ describe('Unicode code-point slicer & spill integration', () => {
     // Tail after marker must start cleanly at the beginning of a complete line
     const tailPart = text.slice(text.indexOf('] ...\n\n') + 7)
     expect(tailPart.startsWith('\x1b[32mLINE-')).toBe(true)
+
+    // 3. Exact CRLF split & mid-ANSI CSI escape split with no nearby newlines
+    const noNewlineAnsi = `${'A'.repeat(298)}\x1b[38;5;196m${'M'.repeat(800)}\x1b[38;5;46m${'Z'.repeat(298)}`
+    const ansiOut = await sliceToolResultContent([{ type: 'text', text: noNewlineAnsi }], {
+      maxChars: 700,
+      headChars: 303, // lands inside '\x1b[38;5;196m'
+      tailChars: 303, // lands inside '\x1b[38;5;46m'
+      toolName: 'ansi_tool',
+      callId: 'c-ansi-mid',
+    })
+    expect(ansiOut.changed).toBe(true)
+    const ansiText = (ansiOut.content[0] as { type: 'text'; text: string }).text
+    const ansiHead = ansiText.slice(0, ansiText.indexOf('\n\n... [dsh-token-governor:'))
+    const ansiTail = ansiText.slice(ansiText.indexOf('] ...\n\n') + 7)
+    expect(ansiHead).toBe('A'.repeat(298))
+    expect(ansiTail).toBe('Z'.repeat(298))
+
+    // 4. Exact '\r\n' split where headChars lands on '\r' and tailChars lands on '\n'
+    const exactCrlf = `${'H'.repeat(299)}\r\n${'M'.repeat(800)}\r\n${'T'.repeat(299)}`
+    const crlfExactOut = await sliceToolResultContent([{ type: 'text', text: exactCrlf }], {
+      maxChars: 700,
+      headChars: 300, // right after '\r' before '\n'
+      tailChars: 300, // right at '\n' after '\r'
+      toolName: 'crlf_tool',
+      callId: 'c-crlf-exact',
+    })
+    expect(crlfExactOut.changed).toBe(true)
+    const crlfExactText = (crlfExactOut.content[0] as { type: 'text'; text: string }).text
+    expect(crlfExactText.slice(0, crlfExactText.indexOf('\n\n... [dsh-token-governor:'))).toBe('H'.repeat(299))
+    expect(crlfExactText.slice(crlfExactText.indexOf('] ...\n\n') + 7)).toBe('T'.repeat(299))
   })
 })
