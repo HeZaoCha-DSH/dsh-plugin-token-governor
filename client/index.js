@@ -282,7 +282,7 @@ window.__ModuleLoader__.load({
       const cols = [
         'sessionId', 'sessionTitle', 'date', 'governed', 'isSubagent', 'workspace', 'calls', 'totalTokens',
         'avgTokensPerCall', 'peakPromptTokens', 'cacheHitRate', 'spilledResults',
-        'spillReReads', 'adaptiveRelaxations', 'compoundedTokensSaved', 'estSavedUsd', 'estSavedCny', 'estCostUsd', 'estCostCny',
+        'spillReReads', 'adaptiveRelaxations', 'imagesOffloaded', 'llmRetries', 'compoundedTokensSaved', 'estSavedUsd', 'estSavedCny', 'estCostUsd', 'estCostCny',
       ]
       const rows = Array.isArray(report?.topSessions) ? report.topSessions : []
       const csv = [cols.join(',')]

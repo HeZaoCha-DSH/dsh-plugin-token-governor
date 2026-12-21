@@ -10,6 +10,7 @@ import {
   resolveDefaultReportDir,
   resolveDefaultSessionsDir,
   resolveDshHome,
+  writeFileSafeAtomic,
 } from '../../src/ledger-store.js'
 import { TelemetryLedger } from '../../src/telemetry.js'
 
@@ -61,6 +62,8 @@ describe('PersistentLedgerStore and DSH_HOME path resolution', () => {
       mem.recordInlineSlice(id, 40_000, true)
       mem.recordProactivePrune(id, 12_000)
       mem.recordProactiveCompaction(id, 60_000)
+      mem.recordLlmRetry(id)
+      mem.getOrCreate(id).imagesOffloaded += 3
       mem.recordAssistantUsage(
         id,
         1,
@@ -92,7 +95,15 @@ describe('PersistentLedgerStore and DSH_HOME path resolution', () => {
     const s0 = loaded.get('sess-0')!
     expect(s0.steps).toBe(2)
     expect(s0.compoundedTokensSaved).toBeGreaterThan(100_000)
+    expect(s0.imagesOffloaded).toBe(3)
+    expect(s0.llmRetries).toBe(1)
     expect(warn).not.toHaveBeenCalled()
+
+    // Verify writeFileSafeAtomic writes atomically and rejects directories
+    const atomicTarget = join(dir, 'atomic-out', 'report.txt')
+    await writeFileSafeAtomic(atomicTarget, 'hello atomic')
+    expect((await stat(atomicTarget)).size).toBe(12)
+    await expect(writeFileSafeAtomic(dir, 'cannot overwrite dir')).rejects.toThrow()
   })
 
   it('contains write errors gracefully via warn callback', async () => {

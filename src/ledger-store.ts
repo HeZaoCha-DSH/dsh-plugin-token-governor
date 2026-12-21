@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { appendFile, lstat, mkdir, rename } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -64,6 +65,30 @@ export function resolveDefaultScanCachePath(): string {
 
 export function resolveDefaultProjCacheDir(): string {
   return join(resolveDshHome(), 'storages', 'session_projcache', 'sessions')
+}
+
+/**
+ * Symlink-safe atomic UTF-8 file writer (`0o600` file / `0o700` parent dir)
+ * shared by report exports and CLI outputs.
+ */
+export async function writeFileSafeAtomic(filePath: string, content: string): Promise<void> {
+  try {
+    const st = await lstat(filePath)
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink at ${filePath}`)
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+  }
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    await rename(tmpPath, filePath)
+  } catch (err) {
+    await unlink(tmpPath).catch(() => undefined)
+    throw err
+  }
 }
 
 /**
@@ -173,6 +198,8 @@ function parseLedgerLine(line: string): LedgerRecord | null {
       runawayHalts: numField(raw, 'runawayHalts'),
       spillReReads: numField(raw, 'spillReReads'),
       adaptiveRelaxations: numField(raw, 'adaptiveRelaxations'),
+      imagesOffloaded: numField(raw, 'imagesOffloaded'),
+      llmRetries: numField(raw, 'llmRetries'),
     }
   } catch {
     return null

@@ -79,6 +79,8 @@ export interface BiSessionRow {
   readonly spilledResults: number
   readonly spillReReads: number
   readonly adaptiveRelaxations: number
+  readonly imagesOffloaded: number
+  readonly llmRetries: number
   readonly estSavedUsd: number
   readonly estSavedCny: number
   readonly estCostUsd: number
@@ -755,6 +757,8 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
       spilledResults: led?.spilledResults ?? 0,
       spillReReads: led?.spillReReads ?? 0,
       adaptiveRelaxations: led?.adaptiveRelaxations ?? 0,
+      imagesOffloaded: led?.imagesOffloaded ?? 0,
+      llmRetries: led?.llmRetries ?? 0,
       estSavedUsd: Number(estSavedUsd.toFixed(4)),
       estSavedCny: Number((estSavedUsd * pricing.usdToCnyRate).toFixed(2)),
       estCostUsd: Number(estCostUsd.toFixed(4)),
@@ -937,6 +941,8 @@ export function renderBiCsv(report: BiReport): string {
     'spilled_results',
     'spill_rereads',
     'adaptive_relaxations',
+    'images_offloaded',
+    'llm_retries',
     'est_saved_usd',
     'est_saved_cny',
     'est_cost_usd',
@@ -975,6 +981,8 @@ export function renderBiCsv(report: BiReport): string {
         r.spilledResults,
         r.spillReReads,
         r.adaptiveRelaxations,
+        r.imagesOffloaded,
+        r.llmRetries,
         r.estSavedUsd,
         r.estSavedCny,
         r.estCostUsd,
@@ -1532,7 +1540,7 @@ function download(name, mime, text){
 }
 document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json', JSON.stringify(REPORT, null, 2)));
 document.getElementById('btn-csv').addEventListener('click', () => {
-  const cols = ['sessionId','sessionTitle','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','compoundedTokensSaved','estSavedUsd','estSavedCny','estCostUsd','estCostCny'];
+  const cols = ['sessionId','sessionTitle','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','imagesOffloaded','llmRetries','compoundedTokensSaved','estSavedUsd','estSavedCny','estCostUsd','estCostCny'];
   const csv = [cols.join(',')].concat(REPORT.topSessions.map(r => cols.map(c => {
     let s = String(r[c] ?? '');
     if (/^[\\t\\r\\n]|^\\s*[=+\\-@]/.test(s)) s = "'" + s;

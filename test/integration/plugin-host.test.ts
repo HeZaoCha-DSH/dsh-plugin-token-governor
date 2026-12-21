@@ -1167,7 +1167,7 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
   it('enforces subagent step limits, injects anti-thrash nudge on repeated tool failures, records llm/retry, and cooperates cleanly with Token Stride', async () => {
     const saveText = vi.fn(async () => ({ locator: '/tmp/dsh-spill/coop.txt' }))
-    const { ctx } = createMockHost({
+    const { ctx, registeredCommands } = createMockHost({
       spillStore: { saveText },
       tools: { getAll: () => [{ name: 'stride_read_ref' }, { name: 'stride_telemetry' }] },
     })
@@ -1231,13 +1231,22 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     )
     expect(step4.kind).toBe('reject')
 
-    // 4. llm/retry event recorded without throwing
+    // 4. llm/retry event recorded without throwing & /token-guard prune works via built-in session.append without external toolResultPruner
     ;(ctx.emit as (...args: unknown[]) => void)('session/event', subAgent.session, {
       seq: 9 as SessionSeq,
       time: Date.now(),
       type: 'llm/retry',
       data: { turn: 1, step: 2 },
     } as unknown as SessionEvent)
+    ;(subAgent.session as unknown as { append: () => unknown[] }).append = () => []
+    const pruneCmdRes = await registeredCommands.get('token-guard')!.handler({
+      commandId: 'cmd-builtin-prune' as CommandInvocation['commandId'],
+      agent: subAgent,
+      rawInput: 'prune',
+      attachments: [],
+      signal,
+    })
+    expect(pruneCmdRes.kind).toBe('success')
 
     await fork.dispose()
   })

@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildBiReport, renderBiCsv, renderBiHtml } from './bi.js'
-import { resolveDefaultLedgerPath, resolveDefaultReportDir, resolveDefaultSessionsDir } from './ledger-store.js'
+import {
+  resolveDefaultLedgerPath,
+  resolveDefaultReportDir,
+  resolveDefaultSessionsDir,
+  writeFileSafeAtomic,
+} from './ledger-store.js'
 
 export interface CliRunOptions {
   readonly command: 'report' | 'help'
@@ -138,8 +142,7 @@ export async function runCli(argv: readonly string[]): Promise<{ exitCode: numbe
         ? renderBiCsv(report)
         : `${JSON.stringify(report, null, 2)}\n`
 
-  await mkdir(dirname(opts.outPath), { recursive: true, mode: 0o700 })
-  await writeFile(opts.outPath, payload, { encoding: 'utf8', mode: 0o600 })
+  await writeFileSafeAtomic(opts.outPath, payload)
 
   const deltaStr =
     report.comparison.avgTokensPerCallDeltaPct !== null

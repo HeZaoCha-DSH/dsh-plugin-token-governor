@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
@@ -23,6 +22,7 @@ import {
   PersistentLedgerStore,
   resolveConfiguredLedgerPath,
   resolveDefaultReportDir,
+  writeFileSafeAtomic,
 } from './ledger-store.js'
 import { sliceToolResultContent, type MinimalSpillStore } from './slicer.js'
 import { TelemetryLedger, formatStatusReport, type UsageLike } from './telemetry.js'
@@ -357,7 +357,7 @@ export function apply(ctx: Context, config: Config): void {
     if (filePath.length === 0) {
       for (const b of blocks) {
         if (b?.type === 'text' && typeof b.text === 'string') {
-          const m = /<path>([^<\r\n]{1,512})<\/path>/u.exec(b.text.slice(0, 600))
+          const m = /^\s*<path>([^<\r\n]{1,512})<\/path>/u.exec(b.text.slice(0, 600))
           if (m?.[1]) {
             filePath = m[1].trim()
             break
@@ -849,12 +849,12 @@ export function apply(ctx: Context, config: Config): void {
               ? renderBiHtml(report, {
                   defaultLocale: config.dashboardDefaultLocale,
                   pageSize: config.dashboardPageSize,
+                  pluginVersion: PLUGIN_VERSION,
                 })
               : fmtArg === 'csv'
                 ? renderBiCsv(report)
                 : `${JSON.stringify(report, null, 2)}\n`
-          await mkdir(dirname(outPath), { recursive: true, mode: 0o700 })
-          await writeFile(outPath, body, { encoding: 'utf8', mode: 0o600 })
+          await writeFileSafeAtomic(outPath, body)
           const deltaLabel =
             report.comparison.avgTokensPerCallDeltaPct !== null
               ? `${report.comparison.avgTokensPerCallDeltaPct > 0 ? '+' : ''}${report.comparison.avgTokensPerCallDeltaPct}%`
@@ -893,10 +893,10 @@ export function apply(ctx: Context, config: Config): void {
             text: '[dsh-token-governor] Governor is disabled (enabled: false).',
           }
         }
-        if (getPruner() === undefined) {
+        if (getPruner() === undefined && typeof (session as { append?: unknown }).append !== 'function') {
           return {
             kind: 'error',
-            text: '[dsh-token-governor] toolResultPruner service is not mounted in this profile.',
+            text: '[dsh-token-governor] Neither toolResultPruner nor session.append is available in this profile.',
           }
         }
         // DSH V4 session logs forbid appending tool/result replacements outside an open turn;
