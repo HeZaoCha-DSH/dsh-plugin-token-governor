@@ -5,6 +5,15 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.4] - 2026-12-21
+
+### Fixed
+- **Windows Excel CSV UTF-8 BOM & CRLF**: Prepended UTF-8 BOM (`\uFEFF`) and switched to RFC 4180 CRLF (`\r\n`) in `renderBiCsv`, standalone HTML CSV export, and Desktop BI panel CSV export so Chinese session titles and workspace paths open without GBK mojibake in Windows Excel; added explicit `charset=utf-8` to JSON Blob exports.
+- **Windows CP936/GBK Console Safety**: Replaced non-ASCII symbols (`¥`, `·`, `…`, `—`) with pure ASCII (`CNY`, `|`, `...`, `-`) in CLI summaries, `/token-guard report` output, duplicate-read notices, and tool-output slice markers so legacy Windows terminals never render garbled characters.
+- **Line / CRLF / ANSI-Safe Tool Output Slicing**: Added `O(1)` boundary alignment in `slicer.ts` so head/tail cuts never split `\r\n` pairs, ANSI CSI escape sequences, or mid-line text when a nearby newline exists.
+- **Cross-Frame ZSTD UTF-8 & Surrogate-Pair Integrity**: Switched `parseMultiFrameZstd` to Node's `StringDecoder('utf8')` so multi-byte UTF-8 characters spanning ZSTD frame boundaries decode cleanly without `\uFFFD`, and made `cleanTitleText`, `sanitizeInlineLabel`, and `sanitizeDisplayId` surrogate-pair-safe.
+- **Desktop BI Error Banner Wrapping**: Enabled flex wrapping and `overflow-wrap: anywhere` on the embedded BI dashboard error banner so long Windows paths never push the Retry button out of view.
+
 ## [1.7.3] - 2026-12-21
 
 ### Changed

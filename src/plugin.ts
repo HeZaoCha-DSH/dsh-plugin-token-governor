@@ -536,7 +536,7 @@ export function apply(ctx: Context, config: Config): void {
             }
             const prev = cache.get(target.key)
             if (prev !== undefined && prev.hash === hash) {
-              const notice = `[dsh-token-governor: duplicate read collapsed — identical ${joinedText.length.toLocaleString('en-US')} chars of "${target.normPath}" already in current session context; no file changes detected]`
+              const notice = `[dsh-token-governor: duplicate read collapsed - identical ${joinedText.length.toLocaleString('en-US')} chars of "${target.normPath}" already in current session context; no file changes detected]`
               const saved = Math.max(0, joinedText.length - notice.length)
               if (saved >= 1_000 && sessionId !== undefined) {
                 ledger.recordInlineSlice(sessionId, saved, false)
@@ -863,10 +863,10 @@ export function apply(ctx: Context, config: Config): void {
             kind: 'success',
             text: [
               `[dsh-token-governor] BI report generated (${fmtArg.toUpperCase()}) -> ${outPath}`,
-              `- Sessions     : ${report.overall.sessions} (${report.before.sessions} baseline / ${report.after.sessions} governed) · ${report.overall.calls.toLocaleString('en-US')} calls`,
+              `- Sessions     : ${report.overall.sessions} (${report.before.sessions} baseline / ${report.after.sessions} governed) | ${report.overall.calls.toLocaleString('en-US')} calls`,
               `- Avg Tok/Call : ${report.before.avgTokensPerCall.toLocaleString('en-US')} -> ${report.after.avgTokensPerCall.toLocaleString('en-US')} (${deltaLabel})`,
               `- KV Cache Hit : ${report.before.cacheHitRate}% -> ${report.after.cacheHitRate}%`,
-              `- Saved Tokens : ~${report.savingsBreakdown.totalCompoundedTokens.toLocaleString('en-US')} compounded tok (est. ¥${report.after.estSavedCny.toFixed(2)} / $${report.after.estSavedUsd.toFixed(4)})`,
+              `- Saved Tokens : ~${report.savingsBreakdown.totalCompoundedTokens.toLocaleString('en-US')} compounded tok (est. CNY ${report.after.estSavedCny.toFixed(2)} / $${report.after.estSavedUsd.toFixed(4)})`,
             ].join('\n'),
           }
         } catch (err) {

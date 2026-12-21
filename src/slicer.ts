@@ -151,6 +151,12 @@ export function sliceTailCodePoints(text: string, tailCodePoints: number): strin
 export function sanitizeInlineLabel(value: string, maxLen = 64): string {
   let out = ''
   for (let i = 0; i < value.length && out.length < maxLen; i += 1) {
+    if (isSurrogatePairAt(value, i)) {
+      if (out.length + 2 > maxLen) break
+      out += value[i]! + value[i + 1]!
+      i += 1
+      continue
+    }
     const code = value.charCodeAt(i)
     if (code <= 0x1f || code === 0x7f || code === 0x5b || code === 0x5d) {
       if (out.length > 0 && !out.endsWith(' ')) out += ' '
@@ -159,6 +165,97 @@ export function sanitizeInlineLabel(value: string, maxLen = 64): string {
     }
   }
   return out.trim() || 'tool'
+}
+
+const LINE_SNAP_WINDOW = 256
+const ANSI_SCAN_WINDOW = 32
+
+function isAnsiCsiFinal(code: number): boolean {
+  return code >= 0x40 && code <= 0x7e
+}
+
+/**
+ * Align a head cut backward so it never splits CRLF (`\r\n`), an ANSI CSI escape sequence,
+ * or (when a newline exists within LINE_SNAP_WINDOW) the middle of a line.
+ */
+function alignHeadCut(text: string, endUtf16: number): number {
+  let pos = endUtf16
+  if (pos <= 0 || pos >= text.length) return pos
+
+  // Never split a CRLF pair leaving a dangling bare '\r'.
+  if (text.charCodeAt(pos - 1) === 0x0d && text.charCodeAt(pos) === 0x0a) {
+    pos -= 1
+  }
+
+  // Never cut in the middle of an ANSI CSI escape sequence (`\x1b[...`).
+  const escFloor = Math.max(0, pos - ANSI_SCAN_WINDOW)
+  for (let i = pos - 1; i >= escFloor; i -= 1) {
+    if (text.charCodeAt(i) === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5b) {
+      let terminated = false
+      for (let j = i + 2; j < pos; j += 1) {
+        if (isAnsiCsiFinal(text.charCodeAt(j))) {
+          terminated = true
+          break
+        }
+      }
+      if (!terminated) pos = i
+      break
+    }
+  }
+
+  // Prefer snapping backward to a clean line boundary within LINE_SNAP_WINDOW.
+  const snapFloor = Math.max(1, pos - LINE_SNAP_WINDOW)
+  for (let i = pos - 1; i >= snapFloor; i -= 1) {
+    if (text.charCodeAt(i) === 0x0a) {
+      let cut = i
+      if (cut > 0 && text.charCodeAt(cut - 1) === 0x0d) cut -= 1
+      return cut > 0 ? cut : pos
+    }
+  }
+  return pos
+}
+
+/**
+ * Align a tail cut forward so it never starts on the `\n` of a split CRLF,
+ * inside an ANSI CSI sequence, or (when a newline exists within LINE_SNAP_WINDOW) mid-line.
+ */
+function alignTailCut(text: string, startUtf16: number): number {
+  let pos = startUtf16
+  if (pos <= 0 || pos >= text.length) return pos
+
+  if (text.charCodeAt(pos - 1) === 0x0d && text.charCodeAt(pos) === 0x0a) {
+    pos += 1
+  }
+
+  const escFloor = Math.max(0, pos - ANSI_SCAN_WINDOW)
+  for (let i = pos - 1; i >= escFloor; i -= 1) {
+    if (text.charCodeAt(i) === 0x1b && i + 1 < text.length && text.charCodeAt(i + 1) === 0x5b) {
+      let terminated = false
+      for (let j = i + 2; j < pos; j += 1) {
+        if (isAnsiCsiFinal(text.charCodeAt(j))) {
+          terminated = true
+          break
+        }
+      }
+      if (!terminated) {
+        let end = pos
+        const limit = Math.min(text.length, i + ANSI_SCAN_WINDOW)
+        while (end < limit && !isAnsiCsiFinal(text.charCodeAt(end))) end += 1
+        if (end < limit) pos = end + 1
+      }
+      break
+    }
+  }
+
+  if (text.charCodeAt(pos - 1) === 0x0a) return pos
+
+  const snapCeil = Math.min(text.length - 1, pos + LINE_SNAP_WINDOW)
+  for (let i = pos; i < snapCeil; i += 1) {
+    if (text.charCodeAt(i) === 0x0a) {
+      return i + 1 < text.length ? i + 1 : pos
+    }
+  }
+  return pos
 }
 
 export function sanitizeBaseName(toolName: string): string {
@@ -259,6 +356,24 @@ export async function sliceToolResultContent(
     }
   }
 
+  // Align head and tail cuts to clean line / CRLF / ANSI boundaries so output never breaks mid-escape or leaves bare '\r'.
+  if (headEndUtf16 > 0) {
+    const txt = textAt(headTextPos)
+    const alignedHead = alignHeadCut(txt, headEndUtf16)
+    if (alignedHead < headEndUtf16) {
+      headConsumedCp -= countCodePoints(txt.slice(alignedHead, headEndUtf16))
+      headEndUtf16 = alignedHead
+    }
+  }
+  if (tailStartUtf16 < textAt(tailTextPos).length) {
+    const txt = textAt(tailTextPos)
+    const alignedTail = alignTailCut(txt, tailStartUtf16)
+    if (alignedTail > tailStartUtf16) {
+      tailConsumedCp -= countCodePoints(txt.slice(tailStartUtf16, alignedTail))
+      tailStartUtf16 = alignedTail
+    }
+  }
+
   // Abort before touching spillStore if head and tail touch or overlap.
   if (headTextPos > tailTextPos) return noOp()
   if (headTextPos === tailTextPos && headEndUtf16 >= tailStartUtf16) return noOp()
@@ -308,9 +423,9 @@ export async function sliceToolResultContent(
   const buildMarker = (ref: SpillSavedRef | undefined, anchorBlock = ''): string => {
     const spillLine =
       ref !== undefined
-        ? ` Full output (${ref.bytes} bytes) saved to ${sanitizeInlineLabel(String(ref.locator), 256)} — ${sanitizeInlineLabel(ref.retrievalHint, 256)}`
+        ? ` Full output (${ref.bytes} bytes) saved to ${sanitizeInlineLabel(String(ref.locator), 256)} - ${sanitizeInlineLabel(ref.retrievalHint, 256)}`
         : ''
-    return `\n\n… [dsh-token-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] …${anchorBlock}\n\n`
+    return `\n\n... [dsh-token-governor: omitted ${omittedUnits} of ${totalDisplay} ${unitLabel} from ${safeToolName} output.${spillLine}] ...${anchorBlock}\n\n`
   }
 
   // Pre-spill shrink check: never write an orphan spill file if slicing cannot reduce inline size.

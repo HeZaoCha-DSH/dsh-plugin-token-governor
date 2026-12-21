@@ -273,7 +273,8 @@ window.__ModuleLoader__.load({
       try {
         const res = await fetch(endpoint('api/dsh-token-governor?format=csv'), { credentials: 'same-origin', cache: 'no-store' })
         if (res.ok) {
-          downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', await res.text())
+          const text = await res.text()
+          downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', text.startsWith('\uFEFF') ? text : `\uFEFF${text}`)
           return
         }
       } catch {
@@ -285,7 +286,7 @@ window.__ModuleLoader__.load({
         'spillReReads', 'adaptiveRelaxations', 'imagesOffloaded', 'llmRetries', 'compoundedTokensSaved', 'estSavedUsd', 'estSavedCny', 'estCostUsd', 'estCostCny',
       ]
       const rows = Array.isArray(report?.topSessions) ? report.topSessions : []
-      const csv = [cols.join(',')]
+      const csv = `\uFEFF${[cols.join(',')]
         .concat(
           rows.map((r) =>
             cols
@@ -297,7 +298,7 @@ window.__ModuleLoader__.load({
               .join(','),
           ),
         )
-        .join('\n')
+        .join('\r\n')}\r\n`
       downloadBlob('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv)
     }
 
@@ -474,7 +475,7 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void loadReport(), disabled: loading }, loading ? dict.refreshing : dict.refresh),
           h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void openFullHtml(), disabled: !report }, dict.openFull),
           h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => report && void exportReportCsv(report), disabled: !report }, dict.exportCsv),
-          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => report && downloadBlob('dsh-token-governor-bi.json', 'application/json', JSON.stringify(report, null, 2)), disabled: !report }, dict.exportJson),
+          h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => report && downloadBlob('dsh-token-governor-bi.json', 'application/json;charset=utf-8', JSON.stringify(report, null, 2)), disabled: !report }, dict.exportJson),
         ),
       )
 
@@ -486,8 +487,8 @@ window.__ModuleLoader__.load({
         return h('section', { className: 'dsh-tg-root', style: wrapStyle },
           styleEl,
           header,
-          h('div', { style: { padding: '16px', borderRadius: 8, border: '1px solid rgba(239,68,68,0.35)', color: 'var(--dsw-alias-state-error-primary, #ef4444)', fontSize: 13, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
-            h('span', null, fmt(dict.loadError, { error })),
+          h('div', { style: { padding: '16px', borderRadius: 8, border: '1px solid rgba(239,68,68,0.35)', color: 'var(--dsw-alias-state-error-primary, #ef4444)', fontSize: 13, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 } },
+            h('span', { style: { minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere', wordBreak: 'break-word' } }, fmt(dict.loadError, { error })),
             h('button', { type: 'button', className: 'dsh-tg-btn', onClick: () => void loadReport() }, dict.retry),
           ),
         )

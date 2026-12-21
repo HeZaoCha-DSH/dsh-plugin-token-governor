@@ -154,7 +154,7 @@ export async function runCli(argv: readonly string[]): Promise<{ exitCode: numbe
     `- Scanned      : ${report.scannedFiles} file(s) -> ${report.overall.sessions} session(s), ${report.overall.calls.toLocaleString('en-US')} calls`,
     `- Avg Tok/Call : overall ${report.overall.avgTokensPerCall.toLocaleString('en-US')} | baseline ${report.before.avgTokensPerCall.toLocaleString('en-US')} -> governed ${report.after.avgTokensPerCall.toLocaleString('en-US')} (${deltaStr})`,
     `- KV Cache Hit : overall ${report.overall.cacheHitRate}% | baseline ${report.before.cacheHitRate}% -> governed ${report.after.cacheHitRate}%`,
-    `- Saved Tokens : ~${report.savingsBreakdown.totalCompoundedTokens.toLocaleString('en-US')} compounded tok (est. ¥${report.after.estSavedCny.toFixed(2)} / $${report.after.estSavedUsd.toFixed(4)})`,
+    `- Saved Tokens : ~${report.savingsBreakdown.totalCompoundedTokens.toLocaleString('en-US')} compounded tok (est. CNY ${report.after.estSavedCny.toFixed(2)} / $${report.after.estSavedUsd.toFixed(4)})`,
   ].join('\n')
 
   return { exitCode: 0, output: summary }

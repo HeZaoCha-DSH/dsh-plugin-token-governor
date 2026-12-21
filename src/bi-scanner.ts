@@ -1,6 +1,7 @@
 import { createReadStream } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
+import { StringDecoder } from 'node:string_decoder'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -169,6 +170,8 @@ export function parseMultiFrameZstd(
   }
   if (offsets.length === 0) return { ok: false, abortedByLimit: false }
 
+  const decoder = new StringDecoder('utf8')
+  let pendingUtf8 = false
   let carry = ''
   let decodedAnyFrame = false
   let totalDecompressed = 0
@@ -235,19 +238,24 @@ export function parseMultiFrameZstd(
     if (
       acc.lineNo > 0 &&
       carry.length === 0 &&
+      !pendingUtf8 &&
       decoded[decoded.length - 1] === 0x0a &&
       (!decoded.includes(ASSISTANT_MSG_BUF) || !decoded.includes(USAGE_KEY_BUF))
     ) {
       i = nextIdx
       continue
     }
-    const chunk = carry + decoded.toString('utf8')
+    const chunk = carry + decoder.write(decoded)
+    pendingUtf8 = (decoded[decoded.length - 1]! & 0x80) !== 0
     const lines = chunk.split(/\r?\n/u)
     carry = lines.pop() ?? ''
     for (const line of lines) ingestJsonlLine(acc, line)
     i = nextIdx
   }
-  if (carry.length > 0) ingestJsonlLine(acc, carry)
+  const flushed = carry + decoder.end()
+  if (flushed.length > 0) {
+    for (const line of flushed.split(/\r?\n/u)) ingestJsonlLine(acc, line)
+  }
   return { ok: decodedAnyFrame, abortedByLimit: false }
 }
 

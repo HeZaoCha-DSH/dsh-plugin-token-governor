@@ -59,6 +59,8 @@ describe('dsh-token-governor standalone BI CLI', () => {
 
     const rHtml = await runCli(['report', '--sessions-dir', dir, '--ledger', 'off', '--no-cache', '--since', '2026-12-18T00:00:00Z', '--max-files', '10', '--format', 'html', '--out', htmlOut])
     expect(rHtml.exitCode).toBe(0)
+    expect(rHtml.output).toContain('CNY ')
+    expect(rHtml.output).not.toContain('¥')
     expect(await readFile(htmlOut, 'utf8')).toContain('<!DOCTYPE html>')
 
     const rJson = await runCli(['report', '--sessions-dir', dir, '--ledger', 'off', '--format', 'json', '--out', jsonOut])
@@ -67,7 +69,9 @@ describe('dsh-token-governor standalone BI CLI', () => {
 
     const rCsv = await runCli(['report', '--sessions-dir', dir, '--ledger', join(dir, 'nonexistent.jsonl'), '--format', 'csv', '--out', csvOut])
     expect(rCsv.exitCode).toBe(0)
-    expect(await readFile(csvOut, 'utf8')).toContain('cli-s1')
+    const csvContent = await readFile(csvOut, 'utf8')
+    expect(csvContent.startsWith('\uFEFF')).toBe(true)
+    expect(csvContent).toContain('cli-s1')
     expect(parseCliArgs(['report', '--format', 'json']).outPath).toContain('bi-report.json')
   })
 })
