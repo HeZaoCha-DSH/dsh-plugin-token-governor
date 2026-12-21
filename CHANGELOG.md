@@ -5,6 +5,52 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] - 2026-12-21
+
+### Changed
+
+- **Public Release Documentation & Security Policy**: Updated `README.md`, `CHANGELOG.md`, and `SECURITY.md` with complete `v1.5`–`v1.7` configuration tables, companion plugin co-op architecture (`dsh-anchored-preset` + `dsh-token-stride` + `dsh-token-governor`), absolute HTTPS URLs for npmjs.org rendering, and GitHub Security Advisories reporting channel.
+
+## [1.7.2] - 2026-12-21
+
+### Fixed
+
+- **Ledger Reload Parity**: `parseLedgerLine()` now restores `imagesOffloaded` and `llmRetries` across daemon restarts.
+- **`/token-guard prune` Built-in Support**: Allows arming deterministic zero-LLM pruning on DSH Desktop profiles via `session.append` even when external `toolResultPruner` is not mounted.
+- **Symlink-Safe Atomic Report Writes**: Shared `writeFileSafeAtomic()` (`lstat` symlink rejection + `0o600` temp `wx` + atomic `rename`) applied across `/token-guard report` and CLI `--out`.
+- **Unified CSV Exports & Anchored `<path>` Dedup**: Aligned all CSV exports (`renderBiCsv`, standalone HTML, client fallback) with `images_offloaded` / `llm_retries` and formula-injection neutralization; anchored `<path>` fallback extraction to start of text.
+
+## [1.7.1] - 2026-12-21
+
+### Changed
+
+- Migrated GitHub repository metadata (`package.json`, `README.md`, `.cnb.yml`) to the dedicated [`HeZaoCha-DSH`](https://github.com/HeZaoCha-DSH) organization (`HeZaoCha-DSH/dsh-plugin-token-governor`).
+
+## [1.7.0] - 2026-12-21
+
+### Added
+
+- **Multimodal Stale Image Offloading (`retainImageSteps: 4`)**: Automatically offloads stale `read_image` blocks outside the recent 4 assistant steps via DSH's official `compaction/prune` + `tool/result` surface replace protocol while preserving original file paths.
+- **Zero-`tokenMeter` High-Watermark Fallback**: Evaluates pressure via `Math.max(meterTokens, stats.lastPromptTokens)` and synthesizes surface nodes directly from `session.surface.nodes` when `tokenMeter` is absent.
+- **Subagent Independent Step Guardrails & Loop Anti-Thrash**: Added `subagentWarnTurnSteps` (`25`) and `subagentMaxTurnSteps` (`60`), plus a one-time tail correction nudge after `>= 2` consecutive identical tool failures.
+- **Zero-Conflict Companion Plugin Co-op (`cooperateWithTokenStride: true`)**: Automatically detects `dsh-token-stride` / `dsh-anchored-preset`, defers overlapping `read` dedup to Stride, elevates inline slicing to a 40K safety-net ceiling, and displays Standalone vs Co-op mode in the BI dashboard.
+- **Retry Telemetry**: Tracks `llm/retry` events in telemetry and persistent ledger.
+
+## [1.6.0] - 2026-12-20
+
+### Added
+
+- **Tiered `read` Tool Slicing (`maxReadToolResultChars: 24000`)**: Removed `'read'` from full exemption in favor of a generous 24K head/tail semantic slicer with spill backup and adaptive re-read relaxation.
+- **Same-Session Duplicate `read` Deduplication (`deduplicateReads: true`)**: Collapses identical re-reads (`>= 4K` chars, SHA-256 verified) with automatic invalidation on `edit`/`write`/`apply_patch` and surface compaction/pruning.
+- **Built-in Zero-LLM Old-Tool-Result Pruner & `compactIfNeeded` Fallback**: Official `compaction/prune` surface replacement fallback when external `toolResultPruner` is unavailable, plus dashboard version badge (`v1.x.x`) and runtime service diagnostics.
+
+## [1.5.0] - 2026-12-20
+
+### Changed
+
+- **Human-Readable Session Titles & Unambiguous Money Labels**: Enriches BI session rows from DSH `session_projcache` (`title.val` / `subagent.identity.label`) and clearly separates green **Saved** (`省 ¥x.xx`) from neutral **Actual Spend** (`耗 ¥x.xx`) across Desktop Settings, standalone HTML, and CSV exports.
+- **Local Timezone & Resumed-Session Activity Parity (`v1.4.4`)**: Fixed UTC date shifts and stale creation headers on resumed sessions, upgraded persistent `scan-cache.json` to schema `v2`, and added the 30-day SVG trend chart to the embedded Desktop Settings panel.
+
 ## [1.4.0] - 2026-12-20
 
 ### Added

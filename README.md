@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/dsh-token-governor.svg)](https://www.npmjs.com/package/dsh-token-governor)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-HeZaoCha--DSH%2Fdsh--plugin--token--governor-181717?logo=github)](https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor)
 [![CNB Mirror](https://img.shields.io/badge/CNB%20%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E4%BB%93-context--governor-0052D9)](https://cnb.cool/he.zaocha/Harness-Agent/context-governor)
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor/blob/main/LICENSE)
 
 > **双仓同步开源 / Dual-Repository Open Source**
 > - **GitHub (Global)**: https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor
@@ -21,10 +21,10 @@ On 1M-context models, default compaction waits until ~800K tokens (`contextWindo
 
 `dsh-token-governor` solves all four without registering a single model-facing tool:
 
-1. **Discrete Watermark Compaction (`agent/pre-step`)**: Keeps **0 prefix mutations** below the ceiling (`180,000` tokens for root sessions, `110,000` for subagents) to preserve 98%+ KV cache hits, then runs `ctx.toolResultPruner` first and balanced `ctx.compaction.compactRegion` only if needed.
-2. **Oversized Tool-Result Spill & Cap (`tools/post-execute`)**: Spills top-level non-exempt tool outputs above `20,000` code points to `ctx.spillStore` (best-effort, skipping `read` and nested `run_code` calls) and keeps a surrogate-safe head (`12,000`) + locator hint + tail (`4,000`) inline while preserving multimodal block order.
-3. **Adaptive Reasoning Tiering (`agent.model.select`)**: Caps subagents from `max`/`xhigh` to `medium` (validated against `ctx.llm.resolveModelInfo`) on `agent/created`, and supports opt-in root turn step-down via `stepDownAfterSteps` (default `0` to preserve `request/header` cache stability, restoring prior effort on `turn/end`).
-4. **KV Cache-Drop Telemetry, Runaway Guard & `/token-guard` Command**: Tracks cache hit rates, >30% KV cache drops, mid-session `system/message` rewrites, and inline savings; nudges convergence at 40 steps; halts runaway loops at 120 steps (preserving queued inbox items); exposes `/token-guard [status|prune|compact|reset]`.
+1. **Discrete Watermark Compaction, Zero-LLM Pruning & Stale Image Offloading (`agent/pre-step`)**: Keeps **0 prefix mutations** below the ceiling (`180,000` tokens for root sessions, `110,000` for subagents) to preserve 98%+ KV cache hits. Once exceeded (evaluated via `Math.max(tokenMeter, lastPromptTokens)` so it works even without `tokenMeter`), runs built-in zero-LLM `compaction/prune` old-tool-result pruning + stale multimodal `image` offloading (`retainImageSteps: 4`) before invoking balanced `ctx.compaction.compactRegion` / `compactIfNeeded`.
+2. **Tiered Tool-Result Slicing, `read` Deduplication & Adaptive Re-read Relaxation (`tools/post-execute`)**: Applies structure-aware head/tail slicing with diagnostic anchor preservation (`20,000` chars general / `24,000` chars for `read`), spills full output to `ctx.spillStore`, collapses identical unmodified `read` re-reads via SHA-256 (auto-invalidated on `edit`/`write`/`apply_patch`/compaction), and automatically relaxes per-tool inline caps if spill re-read rate exceeds `30%`.
+3. **Adaptive Reasoning Tiering & Subagent Loop Guardrails (`agent.model.select`)**: Caps subagents from `max`/`xhigh` to `medium`, enforces dedicated subagent step budgets (`25` warn / `60` hard cap vs root `40` / `120`), and injects a one-time correction nudge after `>= 2` consecutive identical tool errors.
+4. **Built-in Bilingual Desktop BI Dashboard & Zero-Conflict Co-op Mode**: Mounts a live ZH/EN Settings sidebar dashboard (KPI deltas, 30-day SVG trend chart, human-readable session titles, unambiguous Save/Spend labels, CSV/JSON export, `v1.x.x` badge) via authenticated DSH Fetch IPC (`/api/dsh-token-governor`). Automatically detects `dsh-token-stride` / `dsh-anchored-preset` and defers overlapping Tool-Plane dedup/slicing for zero-conflict three-layer cooperation.
 
 ## Installation
 
@@ -78,12 +78,21 @@ All thresholds are configurable in `cordis.patch.yml` or the DSH Plugins UI (hot
 | `maxToolResultChars` | `20000` | Max inline Unicode code points per tool result (`0` disables slicing) |
 | `toolResultHeadChars` | `12000` | Leading code points retained when slicing |
 | `toolResultTailChars` | `4000` | Trailing code points retained when slicing |
-| `exemptTools` | `['read', 'todowrite', 'todoread', 'task', 'skill', 'ask_user']` | Tool names exempted from `post-execute` slicing |
+| `maxReadToolResultChars` | `24000` | Dedicated inline char ceiling for `read` tool results (`0` disables) |
+| `deduplicateReads` | `true` | Collapse identical unmodified `read` re-reads (`>= 4K` chars, auto-invalidated on edits) |
+| `exemptTools` | `['todowrite', 'todoread', 'task', 'skill', 'ask_user']` | Tool names exempted from `post-execute` slicing |
 | `subagentReasoningEffort` | `'medium'` | Cap applied when a subagent requests `max`/`xhigh` (`'inherit'` disables) |
 | `stepDownAfterSteps` | `0` | Consecutive steps in one root turn before stepping down `max` (`0` disables by default to preserve `request/header` cache stability) |
 | `stepDownReasoningEffort` | `'high'` | Target effort after `stepDownAfterSteps` |
-| `warnTurnSteps` | `40` | Step count in one turn that triggers a one-time tail convergence nudge (`0` disables) |
-| `maxTurnSteps` | `120` | Hard per-turn step circuit breaker preserving queued inbox (`0` disables) |
+| `warnTurnSteps` | `40` | Root turn step count that triggers a one-time tail convergence nudge (`0` disables) |
+| `maxTurnSteps` | `120` | Root hard per-turn step circuit breaker preserving queued inbox (`0` disables) |
+| `subagentWarnTurnSteps` | `25` | Subagent turn step count that triggers convergence nudge (`0` disables) |
+| `subagentMaxTurnSteps` | `60` | Subagent hard per-turn step ceiling (`0` disables) |
+| `retainImageSteps` | `4` | Recent assistant steps whose `tool/result` images stay inline before older images offload (`0` disables) |
+| `cooperateWithTokenStride` | `true` | Auto-detect `dsh-token-stride` and defer overlapping Tool-Plane dedup/slicing (40K safety net) |
+| `adaptiveSpillReReadRate` | `0.3` | Auto-relax per-tool inline cap when spill re-read rate exceeds this threshold (`0` disables) |
+| `dashboardDefaultLocale` | `'auto'` | Built-in BI dashboard locale (`'auto'`, `'zh'`, or `'en'`) |
+| `dashboardPageSize` | `20` | Default rows per page in the BI session table (`5`–`100`) |
 | `cacheDropRatioThreshold` | `0.3` | Relative drop in `cacheReadTokens` counted as a KV cache drop |
 | `cacheDropMinBaselineTokens` | `16384` | Minimum prior `cacheReadTokens` before evaluating cache drops |
 | `maxTrackedSessions` | `256` | Hard LRU bound on in-memory session telemetry entries |
