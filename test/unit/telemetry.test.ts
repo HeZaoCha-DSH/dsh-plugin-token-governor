@@ -91,5 +91,11 @@ describe('TelemetryLedger LRU, token accounting, and KV cache-drop attribution',
     expect(report).not.toContain('\x1b')
     expect(report).toContain('cache write')
     expect(formatStatusReport(ledger.reset('openai-sess'), 0)).toContain('disabled')
+
+    // Surrogate-pair-safe display ID truncation at 128 UTF-16 boundary
+    const emojiId = ledger.getOrCreate(`🚀-${'a'.repeat(125)}🚀tail`)
+    const emojiReport = formatStatusReport(emojiId, 180_000)
+    expect(emojiReport).toContain('Session 🚀-')
+    expect(emojiReport).not.toContain('\uD83D\n')
   })
 })
