@@ -5,6 +5,16 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-22
+
+### Added
+- **Root Reasoning Step-Down Enabled by Default**: Enabled gentle single-transition root reasoning step-down (`stepDownAfterSteps: 18`, `stepDownReasoningEffort: "high"`) to prevent runaway `max`-effort overthinking in long root turns while preserving KV prefix cache stability.
+- **Parallel Subagent Delegation Nudge**: Added a one-time cache-safe tail notice when a root session performs 8+ consecutive read-only exploration steps without delegating to subagents, guiding small, bounded parallel subagent tasks (5-15 steps each).
+- **Stale Plan / Todo Checkpoint Reminder**: Enhanced `createConvergenceNotice` to remind updating `todo_write` / `update_goal` when 15+ steps have elapsed since the last `todo/write` or `goal/change` event.
+
+### Fixed
+- **Built-in Prune Diagnostics**: Logged host `session.append` rejections via `deps.warn` in `pruneOldToolResultsBuiltIn` instead of silently swallowing errors.
+
 ## [1.7.4] - 2026-12-21
 
 ### Fixed

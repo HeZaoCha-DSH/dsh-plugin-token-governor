@@ -107,7 +107,38 @@ const MIN_DEDUP_READ_CHARS = 4_000
 const MAX_READ_CACHE_PER_SESSION = 128
 const STRIDE_SAFETY_NET_CHARS = 40_000
 const CONSECUTIVE_FAIL_NUDGE_THRESHOLD = 2
+const CONSECUTIVE_READ_DELEGATION_THRESHOLD = 8
+const STALE_PLAN_STEP_GAP = 15
 const WRITE_MUTATION_TOOLS = new Set(['edit', 'write', 'apply_patch', 'multi_edit', 'replace_file_content'])
+const READ_EXPLORATION_TOOLS = new Set([
+  'read',
+  'grep',
+  'glob',
+  'stride_outline',
+  'stride_read_symbol',
+  'stride_context_pack',
+  'stride_batch_read',
+])
+
+function createDelegationNudge(readCount: number): UserMessage {
+  const summary = `Parallel delegation suggestion after ${readCount} read-only steps`
+  const msg: UserMessage = {
+    id: `gov-deleg-${randomUUID()}` as MessageId,
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: `[Context Governor Notice] You have executed ${readCount} consecutive read-only exploration steps in the root session without delegating. For independent recon, module analysis, or reviews, spawn small, bounded parallel subagent tasks (target 5-15 steps each with explicit deliverables) to save root reasoning tokens.`,
+      },
+    ],
+    source: {
+      kind: 'context-governor',
+      form: 'notice',
+      summary,
+    },
+  }
+  return Object.freeze(msg)
+}
 
 function createToolFailureNudge(toolName: string, failCount: number): UserMessage {
   const summary = `Tool retry guidance: "${toolName}" failed ${failCount} times`
@@ -242,8 +273,11 @@ async function applyAgentEffortCap(
   }
 }
 
-function createConvergenceNotice(step: number, maxSteps: number): UserMessage {
+function createConvergenceNotice(step: number, maxSteps: number, stalePlan = false): UserMessage {
   const capHint = maxSteps > 0 ? ` (hard limit: ${maxSteps})` : ''
+  const planHint = stalePlan
+    ? ' Also update your plan/todo progress (todo_write / update_goal) so milestones remain traceable.'
+    : ''
   const summary = `Step budget notice: ${step} steps reached in this turn`
   const msg: UserMessage = {
     id: `gov-${randomUUID()}` as MessageId,
@@ -251,7 +285,7 @@ function createConvergenceNotice(step: number, maxSteps: number): UserMessage {
     content: [
       {
         type: 'text',
-        text: `[Context Governor Notice] This turn has executed ${step} consecutive steps${capHint}. Converge toward a concrete deliverable or concise checkpoint instead of repeating exploratory loops.`,
+        text: `[Context Governor Notice] This turn has executed ${step} consecutive steps${capHint}. Converge toward a concrete deliverable or concise checkpoint instead of repeating exploratory loops.${planHint}`,
       },
     ],
     source: {
@@ -311,6 +345,8 @@ export function apply(ctx: Context, config: Config): void {
   const toolSpillHealth = new Map<string, { spills: number; reReads: number; scale: number }>()
   const sessionReadCache = new WeakMap<Session, Map<string, { hash: string; chars: number }>>()
   const consecutiveToolFailures = new WeakMap<Session, { tool: string; count: number; nudged: boolean }>()
+  const explorationState = new WeakMap<Session, { reads: number; usedSubagent: boolean; nudged: boolean }>()
+  const lastPlanUpdateStep = new WeakMap<Session, number>()
   let compactionErrors = 0
 
   const detectCompanionPlugins = (): { tokenStride: boolean; anchoredPreset: boolean } => {
@@ -495,6 +531,19 @@ export function apply(ctx: Context, config: Config): void {
       }
       const session = exec.agent?.session
       if (session !== undefined) {
+        let exp = explorationState.get(session)
+        if (exp === undefined) {
+          exp = { reads: 0, usedSubagent: false, nudged: false }
+          explorationState.set(session, exp)
+        }
+        if (exec.name === 'subagent' || exec.name === 'subagent_fork') {
+          exp.usedSubagent = true
+          exp.reads = 0
+        } else if (READ_EXPLORATION_TOOLS.has(exec.name)) {
+          exp.reads += 1
+        } else {
+          exp.reads = 0
+        }
         if (isToolFailureResult(result, decision)) {
           const prevFail = consecutiveToolFailures.get(session)
           if (prevFail !== undefined && prevFail.tool === exec.name) {
@@ -692,11 +741,22 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
 
-      // Cache-safe tail notices: convergence nudge at step budget + anti-thrash nudge on repeated consecutive tool errors.
+      // Cache-safe tail notices: convergence + stale-plan nudge, parallel delegation nudge, and anti-thrash tool-error nudge.
       const extraNotices: UserMessage[] = []
       if (effectiveWarnSteps > 0 && step >= effectiveWarnSteps && warnedTurns.get(agent.session) !== turn) {
         warnedTurns.set(agent.session, turn)
-        extraNotices.push(createConvergenceNotice(step, effectiveMaxSteps))
+        const stalePlan = !isSub && step - (lastPlanUpdateStep.get(agent.session) ?? 0) >= STALE_PLAN_STEP_GAP
+        extraNotices.push(createConvergenceNotice(step, effectiveMaxSteps, stalePlan))
+      }
+      const expState = !isSub ? explorationState.get(agent.session) : undefined
+      if (
+        expState !== undefined &&
+        expState.reads >= CONSECUTIVE_READ_DELEGATION_THRESHOLD &&
+        !expState.usedSubagent &&
+        !expState.nudged
+      ) {
+        expState.nudged = true
+        extraNotices.push(createDelegationNudge(expState.reads))
       }
       const failState = consecutiveToolFailures.get(agent.session)
       if (failState !== undefined && failState.count >= CONSECUTIVE_FAIL_NUDGE_THRESHOLD && !failState.nudged) {
@@ -767,6 +827,8 @@ export function apply(ctx: Context, config: Config): void {
     } else if (evType === 'compaction/end') {
       const hasError = (event.data as { error?: unknown } | undefined)?.error !== undefined
       if (!hasError) ledger.recordCompactionEnd(session.id)
+    } else if (evType === 'todo/write' || evType === 'goal/change') {
+      lastPlanUpdateStep.set(session, ledger.peek(session.id)?.steps ?? 0)
     } else if (evType === 'llm/retry') {
       ledger.recordLlmRetry(session.id)
     } else if (evType === 'assistant/message') {

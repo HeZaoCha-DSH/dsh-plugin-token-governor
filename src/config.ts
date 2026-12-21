@@ -85,7 +85,7 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   deduplicateReads: Schema.boolean().default(true).description('同一会话内重复 read 同一未变更大文件时自动折叠为轻量引用（编辑/写入/压缩后自动失效）。'),
   exemptTools: Schema.array(Schema.string()).default([...DEFAULT_EXEMPT_TOOLS]).description('免除单次返回长度截断的工具名称列表。'),
   subagentReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('medium').description('子代理请求 max/xhigh 推理强度时的降档上限（inherit 为不干预）。'),
-  stepDownAfterSteps: Schema.natural().default(0).description('主会话单轮连续执行超过该步数后自动将 max 推理降档（默认 0 关闭以保持 request/header 前缀缓存稳定）。'),
+  stepDownAfterSteps: Schema.natural().default(18).description('主会话单轮连续执行超过该步数后自动将 max 推理降档一次（默认 18，填 0 关闭）。'),
   stepDownReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('high').description('主会话单轮长循环触发降档后的目标推理强度。'),
   warnTurnSteps: Schema.natural().default(40).description('主会话单轮步数达到该值时在历史尾部注入一次轻量收敛提示（0 为关闭）。'),
   maxTurnSteps: Schema.natural().default(120).description('主会话单轮硬熔断步数上限，防止无限死循环并保留待办队列（0 为关闭）。'),
