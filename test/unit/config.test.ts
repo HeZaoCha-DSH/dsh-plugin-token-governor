@@ -21,7 +21,7 @@ describe('Config schema and invariants', () => {
     expect(cfg.cooperateWithTokenStride).toBe(true)
     expect(cfg.exemptTools).toContain('todowrite')
     expect(cfg.subagentReasoningEffort).toBe('medium')
-    expect(cfg.stepDownAfterSteps).toBe(0)
+    expect(cfg.stepDownAfterSteps).toBe(18)
     expect(cfg.warnTurnSteps).toBe(40)
     expect(cfg.maxTurnSteps).toBe(120)
     expect(() => assertValidConfig(cfg)).not.toThrow()

@@ -284,6 +284,7 @@ export async function pruneOldToolResultsBuiltIn(
   targetTokens: number,
   retainTokens: number,
   retainImageSteps = 4,
+  warn?: (msg: string) => void,
 ): Promise<BuiltInPruneResult> {
   const empty: BuiltInPruneResult = { charsRemoved: 0, imagesOffloaded: 0, imageTokensSaved: 0 }
   if (typeof (session as { append?: unknown }).append !== 'function') return empty
@@ -401,8 +402,9 @@ export async function pruneOldToolResultsBuiltIn(
         charsRemoved += savedChars
         estRemaining = Math.max(0, estRemaining - Math.round(savedChars / CHARS_PER_TOKEN_APPROX))
       }
-    } catch {
-      // If host rejects surface replace on this session (e.g. read-only or concurrent write), stop pruning safely.
+    } catch (err) {
+      // If host rejects surface replace on this session (e.g. read-only or concurrent write), log and stop safely.
+      warn?.(`dsh-token-governor: built-in prune append rejected: ${err instanceof Error ? err.message : String(err)}`)
       break
     }
   }
@@ -479,6 +481,7 @@ export async function governPreStepCompaction(
         targetTokens,
         retain,
         config.retainImageSteps,
+        deps.warn,
       )
       if (builtIn.charsRemoved > 0 || builtIn.imagesOffloaded > 0) {
         if (builtIn.charsRemoved > 0) {

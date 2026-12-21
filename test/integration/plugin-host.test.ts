@@ -1248,6 +1248,41 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     })
     expect(pruneCmdRes.kind).toBe('success')
 
+    // 5. Root session consecutive read-only exploration nudge + stale plan reminder in convergence notice
+    const rootAgent = makeAgent('root-deleg-1')
+    for (let i = 0; i < 8; i += 1) {
+      await ctx.waterfall(
+        'tools/post-execute',
+        { name: 'read', callId: `r-${i}`, agent: rootAgent, signal } as unknown as ToolExecution,
+        { content: [{ type: 'text', text: 'short content' }] } as ToolExecutionResult,
+        async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+      )
+    }
+    const rootStep40 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent: rootAgent, messages: [userMsg('go')], turn: 1, step: 40, signal, modelSelection: rootAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('go')] }),
+    )
+    expect(rootStep40.kind).toBe('enter')
+    if (rootStep40.kind === 'enter') {
+      const texts = rootStep40.messages.map((m) => (m.content[0]?.type === 'text' ? m.content[0].text : ''))
+      expect(texts.some((t) => t.includes('8 consecutive read-only exploration steps'))).toBe(true)
+      expect(texts.some((t) => t.includes('todo_write / update_goal'))).toBe(true)
+    }
+    // Emit todo/write and subagent call to exercise reset branches cleanly
+    ;(ctx.emit as (...args: unknown[]) => void)('session/event', rootAgent.session, {
+      seq: 10 as SessionSeq,
+      time: Date.now(),
+      type: 'todo/write',
+      data: {},
+    } as unknown as SessionEvent)
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'subagent', callId: 'sub-1', agent: rootAgent, signal } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: 'ok' }] } as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+
     await fork.dispose()
   })
 })
