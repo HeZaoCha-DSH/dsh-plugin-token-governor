@@ -70,6 +70,7 @@ export interface GovernCompactionOptions {
 export interface CompactionOutcome {
   measuredTokens: number
   prunedChars: number
+  imagesOffloaded: number
   compactedTokens: number
 }
 
@@ -205,25 +206,76 @@ export async function selectBalancedPrefixSpan(
 
 const PRUNE_MIN_TOOL_CHARS = 1_500
 const PRUNE_MARKER = '[dsh-token-governor: pruned old tool output'
+const IMAGE_OFFLOAD_MARKER = '[dsh-token-governor: offloaded'
 const CHARS_PER_TOKEN_APPROX = 4
+/** Conservative visual token estimate per image block when tokenMeter is absent or under-counts images. */
+export const IMAGE_BLOCK_EST_TOKENS = 6_000
 
-function textLengthOfToolResult(event: SessionEvent): number {
-  const content = (event.data as { message?: { content?: readonly { type?: string; text?: string }[] } })?.message?.content
-  if (!Array.isArray(content)) return 0
-  let total = 0
+export interface BuiltInPruneResult {
+  readonly charsRemoved: number
+  readonly imagesOffloaded: number
+  readonly imageTokensSaved: number
+}
+
+function inspectToolResultContent(event: SessionEvent): {
+  textChars: number
+  imageCount: number
+  pathHint: string
+  alreadyPruned: boolean
+} {
+  const content = (
+    event.data as { message?: { content?: readonly { type?: string; text?: string }[] } }
+  )?.message?.content
+  if (!Array.isArray(content)) return { textChars: 0, imageCount: 0, pathHint: '', alreadyPruned: false }
+  let textChars = 0
+  let imageCount = 0
+  let pathHint = ''
   for (const b of content) {
-    if (b?.type === 'text' && typeof b.text === 'string') {
-      if (b.text.startsWith(PRUNE_MARKER)) return 0
-      total += b.text.length
+    if (b?.type === 'image') {
+      imageCount += 1
+    } else if (b?.type === 'text' && typeof b.text === 'string') {
+      if (b.text.startsWith(PRUNE_MARKER) || b.text.startsWith(IMAGE_OFFLOAD_MARKER)) {
+        return { textChars: 0, imageCount: 0, pathHint: '', alreadyPruned: true }
+      }
+      textChars += b.text.length
+      if (pathHint.length === 0) {
+        const m = /<path>([^<\r\n]{1,256})<\/path>/u.exec(b.text.slice(0, 600))
+        if (m?.[1]) pathHint = m[1].trim()
+      }
     }
   }
-  return total
+  return { textChars, imageCount, pathHint, alreadyPruned: false }
+}
+
+function estimateEventTokensFallback(event: SessionEvent): number {
+  const msg = (event.data as { message?: { content?: readonly { type?: string; text?: string }[] } })?.message
+  const content = msg?.content
+  if (!Array.isArray(content)) return 64
+  let tok = 16
+  for (const b of content) {
+    if (b?.type === 'image') tok += IMAGE_BLOCK_EST_TOKENS
+    else if (b?.type === 'text' && typeof b.text === 'string') tok += Math.ceil(b.text.length / CHARS_PER_TOKEN_APPROX)
+    else tok += 64
+  }
+  return tok
+}
+
+function synthesizeSurfaceNodes(
+  session: Session,
+  events: readonly SessionEvent[],
+): MinimalTokenNode[] {
+  const out: MinimalTokenNode[] = []
+  for (const s of session.surface.nodes) {
+    const ev = lookupEventBySeq(events, s)
+    out.push({ seq: s, tokens: ev !== undefined ? estimateEventTokensFallback(ev) : 64 })
+  }
+  return out
 }
 
 /**
- * Built-in deterministic zero-LLM old-tool-result pruner using DSH 0.3's official
- * `compaction/prune` shadow-price + `tool/result` surface replace protocol.
- * Runs when the host does not register an external `toolResultPruner` service.
+ * Built-in deterministic zero-LLM old-tool-result pruner & multimodal image offloader
+ * using DSH 0.3's official `compaction/prune` shadow-price + `tool/result` surface replace protocol.
+ * Runs even when the host does not register `toolResultPruner` or `tokenMeter`.
  */
 export async function pruneOldToolResultsBuiltIn(
   session: Session,
@@ -231,33 +283,64 @@ export async function pruneOldToolResultsBuiltIn(
   totalTokens: number,
   targetTokens: number,
   retainTokens: number,
-): Promise<number> {
-  if (nodes.length < 3 || typeof (session as { append?: unknown }).append !== 'function') return 0
+  retainImageSteps = 4,
+): Promise<BuiltInPruneResult> {
+  const empty: BuiltInPruneResult = { charsRemoved: 0, imagesOffloaded: 0, imageTokensSaved: 0 }
+  if (typeof (session as { append?: unknown }).append !== 'function') return empty
   const events = await session.readEvents()
+  const effectiveNodes = nodes.length > 0 ? nodes : synthesizeSurfaceNodes(session, events)
+  if (effectiveNodes.length < 3) return empty
   const liveNodes = session.surface.nodes
-  if (liveNodes.length !== nodes.length) return 0
+  if (liveNodes.length !== effectiveNodes.length) return empty
 
-  // Protect the recent tail (`retainTokens`) so active work and KV suffix stay intact.
+  // Protect the recent token tail (`retainTokens`) for text pruning.
   let tailTokens = 0
-  let cutoffIdx = nodes.length - 1
-  while (cutoffIdx >= 0) {
-    tailTokens += nodes[cutoffIdx]!.tokens
-    cutoffIdx -= 1
+  let textCutoffIdx = effectiveNodes.length - 1
+  while (textCutoffIdx >= 0) {
+    tailTokens += effectiveNodes[textCutoffIdx]!.tokens
+    textCutoffIdx -= 1
     if (tailTokens >= retainTokens) break
   }
-  if (cutoffIdx < 0) return 0
+
+  // Protect the recent `retainImageSteps` assistant steps for multimodal image offloading.
+  let imageCutoffIdx = -1
+  if (retainImageSteps > 0) {
+    let seenAssistant = 0
+    for (let i = effectiveNodes.length - 1; i >= 0; i -= 1) {
+      const ev = lookupEventBySeq(events, effectiveNodes[i]!.seq)
+      if (ev?.type === 'assistant/message') {
+        seenAssistant += 1
+        if (seenAssistant >= retainImageSteps) {
+          imageCutoffIdx = i - 1
+          break
+        }
+      }
+    }
+  }
+
+  const maxIdx = Math.max(textCutoffIdx, imageCutoffIdx)
+  if (maxIdx < 0) return empty
 
   let estRemaining = totalTokens
   let charsRemoved = 0
+  let imagesOffloaded = 0
+  let imageTokensSaved = 0
   const appendFn = (session as unknown as { append(inputs: readonly Record<string, unknown>[]): unknown }).append.bind(session)
 
-  for (let i = 0; i <= cutoffIdx; i += 1) {
-    if (targetTokens > 0 && estRemaining <= targetTokens) break
-    const node = nodes[i]!
+  for (let i = 0; i <= maxIdx; i += 1) {
+    const canPruneText = i <= textCutoffIdx && (targetTokens <= 0 || estRemaining > targetTokens)
+    const canOffloadImage = retainImageSteps > 0 && i <= imageCutoffIdx
+    if (!canPruneText && !canOffloadImage) continue
+
+    const node = effectiveNodes[i]!
     const ev = lookupEventBySeq(events, node.seq)
     if (ev === undefined || ev.type !== 'tool/result') continue
-    const origChars = textLengthOfToolResult(ev)
-    if (origChars < PRUNE_MIN_TOOL_CHARS) continue
+    const info = inspectToolResultContent(ev)
+    if (info.alreadyPruned) continue
+
+    const offloadImg = canOffloadImage && info.imageCount > 0
+    const pruneText = !offloadImg && canPruneText && info.textChars >= PRUNE_MIN_TOOL_CHARS
+    if (!offloadImg && !pruneText) continue
 
     const data = ev.data as {
       turn?: number
@@ -271,12 +354,21 @@ export async function pruneOldToolResultsBuiltIn(
     }
     if (data?.message === undefined) continue
 
-    const approxRemovedTok = Math.max(1, Math.round(origChars / CHARS_PER_TOKEN_APPROX))
-    const stubText = `${PRUNE_MARKER} (${origChars.toLocaleString('en-US')} chars / ~${approxRemovedTok.toLocaleString('en-US')} tok removed at high context watermark; re-run tool if exact details are needed)]`
-    const saved = Math.max(0, origChars - stubText.length)
-    if (saved < 500) continue
+    let stubText: string
+    let savedChars = 0
+    let savedImgTok = 0
+    if (offloadImg) {
+      savedImgTok = info.imageCount * IMAGE_BLOCK_EST_TOKENS
+      const pathPart = info.pathHint.length > 0 ? ` (${info.pathHint})` : ''
+      stubText = `${IMAGE_OFFLOAD_MARKER} ${info.imageCount} stale image(s)${pathPart} (~${savedImgTok.toLocaleString('en-US')} visual tok freed; call read_image if visual re-inspection is needed)]`
+    } else {
+      const approxRemovedTok = Math.max(1, Math.round(info.textChars / CHARS_PER_TOKEN_APPROX))
+      stubText = `${PRUNE_MARKER} (${info.textChars.toLocaleString('en-US')} chars / ~${approxRemovedTok.toLocaleString('en-US')} tok removed at high context watermark; re-run tool if exact details are needed)]`
+      savedChars = Math.max(0, info.textChars - stubText.length)
+      if (savedChars < 500) continue
+    }
 
-    const shadowedTokenCount = Math.max(1, node.tokens)
+    const shadowedTokenCount = Math.max(1, offloadImg ? Math.max(node.tokens, savedImgTok) : node.tokens)
     try {
       appendFn([
         {
@@ -301,14 +393,20 @@ export async function pruneOldToolResultsBuiltIn(
           },
         },
       ])
-      charsRemoved += saved
-      estRemaining = Math.max(0, estRemaining - Math.round(saved / CHARS_PER_TOKEN_APPROX))
+      if (offloadImg) {
+        imagesOffloaded += info.imageCount
+        imageTokensSaved += savedImgTok
+        estRemaining = Math.max(0, estRemaining - savedImgTok)
+      } else {
+        charsRemoved += savedChars
+        estRemaining = Math.max(0, estRemaining - Math.round(savedChars / CHARS_PER_TOKEN_APPROX))
+      }
     } catch {
       // If host rejects surface replace on this session (e.g. read-only or concurrent write), stop pruning safely.
       break
     }
   }
-  return charsRemoved
+  return { charsRemoved, imagesOffloaded, imageTokensSaved }
 }
 
 /**
@@ -333,14 +431,15 @@ export async function governPreStepCompaction(
     stats.lastSurfaceTokens = measurement.totalTokens
   }
 
-  const effectiveTokens = measurement?.totalTokens ?? stats.lastSurfaceTokens
+  const effectiveTokens = Math.max(measurement?.totalTokens ?? 0, stats.lastPromptTokens, stats.lastSurfaceTokens)
   const overCeiling = ceiling > 0 && effectiveTokens >= ceiling
   if ((!overCeiling && !forcePrune) || inFlightSessions.has(agent.session.id) || signal.aborted) {
-    return { measuredTokens: effectiveTokens, prunedChars: 0, compactedTokens: 0 }
+    return { measuredTokens: effectiveTokens, prunedChars: 0, imagesOffloaded: 0, compactedTokens: 0 }
   }
 
   inFlightSessions.add(agent.session.id)
   let prunedChars = 0
+  let imagesOffloaded = 0
   let compactedTokens = 0
 
   const refreshMeasurement = (): void => {
@@ -369,36 +468,51 @@ export async function governPreStepCompaction(
       }
     }
 
-    // Stage 1b: Built-in zero-LLM old-tool-result pruner via DSH compaction/prune protocol
-    // when host has no external toolResultPruner or it yielded 0 chars.
-    if (prunedChars === 0 && measurement !== undefined && !signal.aborted) {
+    // Stage 1b: Built-in zero-LLM old-tool-result pruner & stale image offloader via DSH compaction/prune protocol.
+    // Runs even when host has no external toolResultPruner or tokenMeter!
+    if ((prunedChars === 0 || config.retainImageSteps > 0) && !signal.aborted) {
       const targetTokens = forcePrune ? 0 : Math.max(retain, Math.floor(ceiling * 0.7))
-      const builtInChars = await pruneOldToolResultsBuiltIn(
+      const builtIn = await pruneOldToolResultsBuiltIn(
         agent.session,
-        measurement.nodes,
-        measurement.totalTokens,
+        measurement?.nodes ?? [],
+        effectiveTokens,
         targetTokens,
         retain,
+        config.retainImageSteps,
       )
-      if (builtInChars > 0) {
-        prunedChars = builtInChars
-        stats.proactivePrunes += 1
-        stats.charsSavedPrune += prunedChars
-        stats.activePrunedCharsSaved += prunedChars
+      if (builtIn.charsRemoved > 0 || builtIn.imagesOffloaded > 0) {
+        if (builtIn.charsRemoved > 0) {
+          prunedChars += builtIn.charsRemoved
+          stats.proactivePrunes += 1
+          stats.charsSavedPrune += builtIn.charsRemoved
+          stats.activePrunedCharsSaved += builtIn.charsRemoved
+        }
+        if (builtIn.imagesOffloaded > 0) {
+          imagesOffloaded = builtIn.imagesOffloaded
+          stats.imagesOffloaded += builtIn.imagesOffloaded
+          stats.activeCompactedTokens += builtIn.imageTokensSaved
+          if (builtIn.charsRemoved === 0) stats.proactivePrunes += 1
+        }
         deps.onSurfaceMutated?.()
         refreshMeasurement()
       }
     }
 
     // Stage 2: Balanced prefix summary compaction ONLY when initial pressure exceeded ceiling and post-prune pressure remains >= 85% of ceiling.
-    if (overCeiling && measurement !== undefined && deps.compaction !== undefined && !signal.aborted) {
+    const postPrunePressure = Math.max(
+      measurement?.totalTokens ?? 0,
+      Math.max(0, effectiveTokens - Math.round(prunedChars / CHARS_PER_TOKEN_APPROX) - imagesOffloaded * IMAGE_BLOCK_EST_TOKENS),
+    )
+    if (overCeiling && deps.compaction !== undefined && !signal.aborted) {
       const postPruneTarget = Math.max(retain + MIN_COMPACT_SPAN_TOKENS, Math.floor(ceiling * 0.85))
       const genKey = generationKey()
       const alreadyChecked = options?.checkedGenerations?.get(agent.session) === genKey
 
-      if (measurement.totalTokens >= postPruneTarget && !alreadyChecked) {
+      if (postPrunePressure >= postPruneTarget && !alreadyChecked) {
         options?.checkedGenerations?.set(agent.session, genKey)
-        const span = await selectBalancedPrefixSpan(agent.session, measurement.nodes, retain)
+        const nodesForSpan =
+          measurement?.nodes ?? synthesizeSurfaceNodes(agent.session, await agent.session.readEvents())
+        const span = await selectBalancedPrefixSpan(agent.session, nodesForSpan, retain)
         if (span !== null && !signal.aborted) {
           try {
             const compactRes = await deps.compaction.compactRegion(span.startSeq, span.endSeq, agent, signal)
@@ -439,8 +553,9 @@ export async function governPreStepCompaction(
   }
 
   return {
-    measuredTokens: measurement?.totalTokens ?? stats.lastSurfaceTokens,
+    measuredTokens: measurement?.totalTokens ?? stats.lastPromptTokens ?? stats.lastSurfaceTokens,
     prunedChars,
+    imagesOffloaded,
     compactedTokens,
   }
 }

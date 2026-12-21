@@ -15,6 +15,10 @@ describe('Config schema and invariants', () => {
     expect(cfg.exemptTools).not.toContain('read')
     expect(cfg.maxReadToolResultChars).toBe(24_000)
     expect(cfg.deduplicateReads).toBe(true)
+    expect(cfg.subagentWarnTurnSteps).toBe(25)
+    expect(cfg.subagentMaxTurnSteps).toBe(60)
+    expect(cfg.retainImageSteps).toBe(4)
+    expect(cfg.cooperateWithTokenStride).toBe(true)
     expect(cfg.exemptTools).toContain('todowrite')
     expect(cfg.subagentReasoningEffort).toBe('medium')
     expect(cfg.stepDownAfterSteps).toBe(0)
@@ -51,5 +55,9 @@ describe('Config schema and invariants', () => {
     expect(() =>
       assertValidConfig(Config({ warnTurnSteps: 80, maxTurnSteps: 60 })),
     ).toThrow(/warnTurnSteps/u)
+
+    expect(() =>
+      assertValidConfig(Config({ subagentWarnTurnSteps: 70, subagentMaxTurnSteps: 60 })),
+    ).toThrow(/subagentWarnTurnSteps/u)
   })
 })

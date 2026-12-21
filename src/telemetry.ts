@@ -18,6 +18,7 @@ export interface SessionStats {
   totalTokens: number
   promptTokensTotal: number
   peakPromptTokens: number
+  lastPromptTokens: number
   lastSurfaceTokens: number
   lastCacheReadTokens: number
   cacheDrops: number
@@ -43,6 +44,8 @@ export interface SessionStats {
   runawayHalts: number
   spillReReads: number
   adaptiveRelaxations: number
+  imagesOffloaded: number
+  llmRetries: number
 }
 
 export interface UsageLike {
@@ -85,6 +88,7 @@ function createEmptyStats(sessionId: string, now = Date.now()): SessionStats {
     totalTokens: 0,
     promptTokensTotal: 0,
     peakPromptTokens: 0,
+    lastPromptTokens: 0,
     lastSurfaceTokens: 0,
     lastCacheReadTokens: 0,
     cacheDrops: 0,
@@ -108,6 +112,8 @@ function createEmptyStats(sessionId: string, now = Date.now()): SessionStats {
     runawayHalts: 0,
     spillReReads: 0,
     adaptiveRelaxations: 0,
+    imagesOffloaded: 0,
+    llmRetries: 0,
   }
 }
 
@@ -226,6 +232,12 @@ export class TelemetryLedger {
     s.updatedAt = Date.now()
   }
 
+  recordLlmRetry(sessionId: string): void {
+    const s = this.getOrCreate(sessionId)
+    s.llmRetries += 1
+    s.updatedAt = Date.now()
+  }
+
   recordAssistantUsage(
     sessionId: string,
     turn: number | undefined,
@@ -274,6 +286,7 @@ export class TelemetryLedger {
     s.outputTokens += out
     s.totalTokens += tot
     s.promptTokensTotal += stepPrompt
+    s.lastPromptTokens = stepPrompt
     if (stepPrompt > s.peakPromptTokens) s.peakPromptTokens = stepPrompt
 
     let dropped = false

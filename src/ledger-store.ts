@@ -37,6 +37,8 @@ export interface LedgerRecord {
   readonly runawayHalts: number
   readonly spillReReads?: number | undefined
   readonly adaptiveRelaxations?: number | undefined
+  readonly imagesOffloaded?: number | undefined
+  readonly llmRetries?: number | undefined
 }
 
 export function resolveDshHome(): string {
@@ -113,6 +115,8 @@ export function toLedgerRecord(stats: SessionStats): LedgerRecord {
     runawayHalts: stats.runawayHalts,
     spillReReads: stats.spillReReads,
     adaptiveRelaxations: stats.adaptiveRelaxations,
+    imagesOffloaded: stats.imagesOffloaded,
+    llmRetries: stats.llmRetries,
   }
 }
 

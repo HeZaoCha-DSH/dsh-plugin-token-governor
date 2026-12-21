@@ -1164,4 +1164,81 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
     await fork.dispose()
   })
+
+  it('enforces subagent step limits, injects anti-thrash nudge on repeated tool failures, records llm/retry, and cooperates cleanly with Token Stride', async () => {
+    const saveText = vi.fn(async () => ({ locator: '/tmp/dsh-spill/coop.txt' }))
+    const { ctx } = createMockHost({
+      spillStore: { saveText },
+      tools: { getAll: () => [{ name: 'stride_read_ref' }, { name: 'stride_telemetry' }] },
+    })
+    const fork = ctx.plugin(governorPlugin, {
+      maxReadToolResultChars: 2_000,
+      deduplicateReads: true,
+      cooperateWithTokenStride: true,
+      subagentWarnTurnSteps: 2,
+      subagentMaxTurnSteps: 3,
+      ledgerPath: 'off',
+    })
+    await fork.inertia
+    await new Promise((r) => setTimeout(r, 0))
+
+    const subAgent = makeAgent('sess-sub-coop', { origin: 'subagent' })
+    const signal = new AbortController().signal
+
+    // 1. Co-op mode with Token Stride: 5,000-char read is NOT deduped or sliced (< 40K safety net)!
+    const mediumRead = `<path>C:\\repo\\a.ts</path>\n${'const a = 1;\n'.repeat(400)}`
+    await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'c1', agent: subAgent, signal, arguments: { path: 'C:\\repo\\a.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: mediumRead }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    const secondRead = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'c2', agent: subAgent, signal, arguments: { path: 'C:\\repo\\a.ts' } } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: mediumRead }] } as unknown as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect((secondRead as { content?: unknown }).content).toBeUndefined()
+    expect(saveText).not.toHaveBeenCalled()
+
+    // 2. Two consecutive edit failures trigger one-time anti-thrash correction nudge in pre-step
+    for (const cid of ['e1', 'e2']) {
+      await ctx.waterfall(
+        'tools/post-execute',
+        { name: 'edit', callId: cid, agent: subAgent, signal } as unknown as ToolExecution,
+        { content: [{ type: 'text', text: 'Error: old_string was not found' }] } as unknown as ToolExecutionResult,
+        async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+      )
+    }
+    const step2 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent: subAgent, messages: [userMsg('go')], turn: 1, step: 2, signal, modelSelection: subAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('go')] }),
+    )
+    expect(step2.kind).toBe('enter')
+    if (step2.kind === 'enter') {
+      const texts = step2.messages.map((m) => (m.content[0]?.type === 'text' ? m.content[0].text : ''))
+      expect(texts.some((t) => t.includes('reached 2') || t.includes('executed 2'))).toBe(true)
+      expect(texts.some((t) => t.includes('Tool "edit" failed 2 times'))).toBe(true)
+    }
+
+    // 3. Subagent hard step limit (step 4 > subagentMaxTurnSteps=3) rejects turn cleanly
+    const step4 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent: subAgent, messages: [userMsg('go')], turn: 1, step: 4, signal, modelSelection: subAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('go')] }),
+    )
+    expect(step4.kind).toBe('reject')
+
+    // 4. llm/retry event recorded without throwing
+    ;(ctx.emit as (...args: unknown[]) => void)('session/event', subAgent.session, {
+      seq: 9 as SessionSeq,
+      time: Date.now(),
+      type: 'llm/retry',
+      data: { turn: 1, step: 2 },
+    } as unknown as SessionEvent)
+
+    await fork.dispose()
+  })
 })

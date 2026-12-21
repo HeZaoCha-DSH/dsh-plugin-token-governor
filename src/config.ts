@@ -38,6 +38,14 @@ export interface Config {
   warnTurnSteps: number
   /** Hard per-turn step ceiling that halts runaway loops while preserving queued inbox (0 disables). */
   maxTurnSteps: number
+  /** Subagent-specific per-turn step threshold for convergence nudge (0 disables). */
+  subagentWarnTurnSteps: number
+  /** Subagent-specific hard per-turn step ceiling (0 disables). */
+  subagentMaxTurnSteps: number
+  /** Recent assistant steps whose tool/result images are retained before offloading stale images (0 disables). */
+  retainImageSteps: number
+  /** Automatically defer overlapping Tool-Plane dedup/slicing when dsh-token-stride is installed. */
+  cooperateWithTokenStride: boolean
   /** Relative drop in cacheReadTokens (0 < r <= 1) counted as a KV cache drop event. */
   cacheDropRatioThreshold: number
   /** Minimum prior-step cacheReadTokens required before evaluating cache drops. */
@@ -79,8 +87,12 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   subagentReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('medium').description('子代理请求 max/xhigh 推理强度时的降档上限（inherit 为不干预）。'),
   stepDownAfterSteps: Schema.natural().default(0).description('主会话单轮连续执行超过该步数后自动将 max 推理降档（默认 0 关闭以保持 request/header 前缀缓存稳定）。'),
   stepDownReasoningEffort: Schema.union(EFFORT_OVERRIDES).default('high').description('主会话单轮长循环触发降档后的目标推理强度。'),
-  warnTurnSteps: Schema.natural().default(40).description('单轮步数达到该值时在历史尾部注入一次轻量收敛提示（0 为关闭）。'),
-  maxTurnSteps: Schema.natural().default(120).description('单轮硬熔断步数上限，防止无限死循环并保留待办队列（0 为关闭）。'),
+  warnTurnSteps: Schema.natural().default(40).description('主会话单轮步数达到该值时在历史尾部注入一次轻量收敛提示（0 为关闭）。'),
+  maxTurnSteps: Schema.natural().default(120).description('主会话单轮硬熔断步数上限，防止无限死循环并保留待办队列（0 为关闭）。'),
+  subagentWarnTurnSteps: Schema.natural().default(25).description('子代理单轮步数达到该值时注入一次轻量收敛提示（0 为关闭）。'),
+  subagentMaxTurnSteps: Schema.natural().default(60).description('子代理单轮硬熔断步数上限，防止单子代理长尾空转拖慢整棵任务树（0 为关闭）。'),
+  retainImageSteps: Schema.natural().default(4).description('高水位裁剪时保留最近多少步的图片结果，更早的历史图片将卸载为轻量占位提示（0 为关闭图片卸载）。'),
+  cooperateWithTokenStride: Schema.boolean().default(true).description('检测到宿主机已安装 dsh-token-stride 时自动进入零冲突协同模式（退让 read 去重并将大输出切片降级为 40K 兜底网）。'),
   cacheDropRatioThreshold: Schema.number().min(0.05).max(1).default(0.3).description('判定 KV 缓存发生断崖跌落的相对跌幅比例（默认 0.3 即跌落超 30%）。'),
   cacheDropMinBaselineTokens: Schema.natural().default(16_384).description('判定 KV 缓存跌落所需的上一轮最小已缓存 Token 基线。'),
   maxTrackedSessions: Schema.natural().min(8).max(4096).default(256).description('内存中最多保留的会话遥测条目数（LRU 硬上限，防长驻内存增长）。'),
@@ -114,6 +126,11 @@ export function assertValidConfig(config: Config): void {
   if (config.maxTurnSteps > 0 && config.warnTurnSteps > config.maxTurnSteps) {
     throw new RangeError(
       `dsh-token-governor: warnTurnSteps (${config.warnTurnSteps}) cannot exceed maxTurnSteps (${config.maxTurnSteps})`,
+    )
+  }
+  if (config.subagentMaxTurnSteps > 0 && config.subagentWarnTurnSteps > config.subagentMaxTurnSteps) {
+    throw new RangeError(
+      `dsh-token-governor: subagentWarnTurnSteps (${config.subagentWarnTurnSteps}) cannot exceed subagentMaxTurnSteps (${config.subagentMaxTurnSteps})`,
     )
   }
 }

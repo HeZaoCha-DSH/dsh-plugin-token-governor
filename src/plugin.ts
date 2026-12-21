@@ -105,7 +105,48 @@ const PLUGIN_VERSION: string = (() => {
 
 const MIN_DEDUP_READ_CHARS = 4_000
 const MAX_READ_CACHE_PER_SESSION = 128
+const STRIDE_SAFETY_NET_CHARS = 40_000
+const CONSECUTIVE_FAIL_NUDGE_THRESHOLD = 2
 const WRITE_MUTATION_TOOLS = new Set(['edit', 'write', 'apply_patch', 'multi_edit', 'replace_file_content'])
+
+function createToolFailureNudge(toolName: string, failCount: number): UserMessage {
+  const summary = `Tool retry guidance: "${toolName}" failed ${failCount} times`
+  const msg: UserMessage = {
+    id: `gov-retry-${randomUUID()}` as MessageId,
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: `[Context Governor Notice] Tool "${toolName}" failed ${failCount} times in a row. Refresh the current file or task state before retrying instead of repeating the same arguments.`,
+      },
+    ],
+    source: {
+      kind: 'context-governor',
+      form: 'notice',
+      summary,
+    },
+  }
+  return Object.freeze(msg)
+}
+
+function isToolFailureResult(
+  result: Readonly<ToolExecutionResult>,
+  decision: PostToolDecision,
+): boolean {
+  try {
+    if (decision.kind === 'block') return true
+    if ((result as { isError?: unknown; error?: unknown }).isError === true) return true
+    if ((result as { error?: unknown }).error !== undefined) return true
+    const blocks = decision.content ?? result.content
+    if (Array.isArray(blocks) && blocks.length > 0 && blocks[0]?.type === 'text' && typeof blocks[0].text === 'string') {
+      const head = blocks[0].text.slice(0, 120)
+      if (/^(?:Error:|stale team task|old_string was not found)/u.test(head)) return true
+    }
+  } catch {
+    // Ignore malformed/throwing content blocks; let slicer error boundary handle them cleanly.
+  }
+  return false
+}
 
 const EFFORT_RANK: Readonly<Record<string, number>> = {
   off: 0,
@@ -269,7 +310,31 @@ export function apply(ctx: Context, config: Config): void {
   const pendingSpills = new WeakMap<Session, Map<string, string>>()
   const toolSpillHealth = new Map<string, { spills: number; reReads: number; scale: number }>()
   const sessionReadCache = new WeakMap<Session, Map<string, { hash: string; chars: number }>>()
+  const consecutiveToolFailures = new WeakMap<Session, { tool: string; count: number; nudged: boolean }>()
   let compactionErrors = 0
+
+  const detectCompanionPlugins = (): { tokenStride: boolean; anchoredPreset: boolean } => {
+    let tokenStride = false
+    let anchoredPreset = false
+    try {
+      const toolsSvc = ctx.get?.('tools') as { getAll?: () => readonly { name?: string }[] } | undefined
+      const allTools = toolsSvc?.getAll?.()
+      if (Array.isArray(allTools)) {
+        for (const t of allTools) {
+          if (t?.name === 'stride_read_ref' || t?.name === 'stride_telemetry') {
+            tokenStride = true
+            break
+          }
+        }
+      }
+      if (ctx.get?.('anchoredBootstrap') !== undefined || ctx.get?.('agentPresets') !== undefined) {
+        anchoredPreset = true
+      }
+    } catch {
+      // Optional introspection only; never disrupt runtime execution.
+    }
+    return { tokenStride, anchoredPreset }
+  }
 
   const extractReadKeyAndPath = (
     exec: ToolExecution,
@@ -428,6 +493,19 @@ export function apply(ctx: Context, config: Config): void {
       if (WRITE_MUTATION_TOOLS.has(exec.name)) {
         invalidateReadCacheForWrite(exec)
       }
+      const session = exec.agent?.session
+      if (session !== undefined) {
+        if (isToolFailureResult(result, decision)) {
+          const prevFail = consecutiveToolFailures.get(session)
+          if (prevFail !== undefined && prevFail.tool === exec.name) {
+            prevFail.count += 1
+          } else {
+            consecutiveToolFailures.set(session, { tool: exec.name, count: 1, nudged: false })
+          }
+        } else {
+          consecutiveToolFailures.delete(session)
+        }
+      }
       if (exec.parent !== undefined || exemptSet.has(exec.name)) {
         return decision
       }
@@ -436,11 +514,11 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const sourceBlocks = decision.content ?? result.content
-      const session = exec.agent?.session
       const sessionId = session?.id
+      const coopStride = config.cooperateWithTokenStride && detectCompanionPlugins().tokenStride
 
-      // 2a. Same-session identical `read` deduplication (invalidated automatically on edit/write/prune/compaction).
-      if (exec.name === 'read' && config.deduplicateReads && session !== undefined) {
+      // 2a. Same-session identical `read` deduplication (deferred automatically when dsh-token-stride is active).
+      if (exec.name === 'read' && config.deduplicateReads && !coopStride && session !== undefined) {
         let joinedText = ''
         let textOnly = true
         for (const b of sourceBlocks) {
@@ -477,10 +555,12 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
 
-      // 2b. Tiered inline cap: dedicated cap for `read` (default 24K) vs general tools (default 20K).
+      // 2b. Tiered inline cap: dedicated cap for `read` (default 24K) vs general tools (default 20K);
+      // when cooperating with dsh-token-stride, elevate to a 40K safety-net ceiling to avoid double-slicing.
       const isRead = exec.name === 'read'
-      const baseMax = isRead ? config.maxReadToolResultChars : config.maxToolResultChars
-      if (baseMax <= 0) return decision
+      const rawBaseMax = isRead ? config.maxReadToolResultChars : config.maxToolResultChars
+      if (rawBaseMax <= 0) return decision
+      const baseMax = coopStride ? Math.max(rawBaseMax, STRIDE_SAFETY_NET_CHARS) : rawBaseMax
 
       const scale = toolSpillHealth.get(exec.name)?.scale ?? 1
       const effMax = Math.round(baseMax * scale)
@@ -546,13 +626,17 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const stats = ledger.getOrCreate(agent.session.id)
-      if (isSubagentSession(agent.session)) stats.isSubagent = true
+      const isSub = isSubagentSession(agent.session)
+      if (isSub) stats.isSubagent = true
+
+      const effectiveMaxSteps = isSub ? config.subagentMaxTurnSteps : config.maxTurnSteps
+      const effectiveWarnSteps = isSub ? config.subagentWarnTurnSteps : config.warnTurnSteps
 
       // Hard per-turn runaway circuit breaker (preserves queued next-turn inbox).
-      if (config.maxTurnSteps > 0 && step > config.maxTurnSteps) {
+      if (effectiveMaxSteps > 0 && step > effectiveMaxSteps) {
         stats.runawayHalts += 1
         ledgerStore?.enqueue(stats)
-        const reason = `dsh-token-governor: halted runaway turn #${turn} at step ${step} (maxTurnSteps=${config.maxTurnSteps})`
+        const reason = `dsh-token-governor: halted runaway turn #${turn} at step ${step} (maxTurnSteps=${effectiveMaxSteps})`
         logWarn(ctx, reason)
         try {
           agent.cancel({ kind: 'hook', reason }, { keepInbox: true })
@@ -608,12 +692,21 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
 
-      // Cache-safe tail convergence nudge (at most once per turn, immune to LRU eviction / reset).
-      if (config.warnTurnSteps > 0 && step >= config.warnTurnSteps && warnedTurns.get(agent.session) !== turn) {
+      // Cache-safe tail notices: convergence nudge at step budget + anti-thrash nudge on repeated consecutive tool errors.
+      const extraNotices: UserMessage[] = []
+      if (effectiveWarnSteps > 0 && step >= effectiveWarnSteps && warnedTurns.get(agent.session) !== turn) {
         warnedTurns.set(agent.session, turn)
+        extraNotices.push(createConvergenceNotice(step, effectiveMaxSteps))
+      }
+      const failState = consecutiveToolFailures.get(agent.session)
+      if (failState !== undefined && failState.count >= CONSECUTIVE_FAIL_NUDGE_THRESHOLD && !failState.nudged) {
+        failState.nudged = true
+        extraNotices.push(createToolFailureNudge(failState.tool, failState.count))
+      }
+      if (extraNotices.length > 0) {
         return {
           ...decision,
-          messages: [...decision.messages, createConvergenceNotice(step, config.maxTurnSteps)],
+          messages: [...decision.messages, ...extraNotices],
         }
       }
 
@@ -674,6 +767,8 @@ export function apply(ctx: Context, config: Config): void {
     } else if (evType === 'compaction/end') {
       const hasError = (event.data as { error?: unknown } | undefined)?.error !== undefined
       if (!hasError) ledger.recordCompactionEnd(session.id)
+    } else if (evType === 'llm/retry') {
+      ledger.recordLlmRetry(session.id)
     } else if (evType === 'assistant/message') {
       const data = event.data as { turn?: number; usage?: UsageLike }
       const drop = ledger.recordAssistantUsage(
@@ -890,23 +985,31 @@ export function apply(ctx: Context, config: Config): void {
     return inFlightReport
   }
 
-  const buildSummaryPayload = async () => ({
-    ...(await loadLiveReport()),
-    pluginVersion: PLUGIN_VERSION,
-    runtimeDiagnostics: {
-      services: {
-        tokenMeter: Boolean(getTokenMeter()),
-        compaction: Boolean(getCompaction()),
-        toolResultPruner: Boolean(getPruner()),
-        spillStore: Boolean(getSpillStore()),
+  const buildSummaryPayload = async () => {
+    const companions = detectCompanionPlugins()
+    return {
+      ...(await loadLiveReport()),
+      pluginVersion: PLUGIN_VERSION,
+      runtimeDiagnostics: {
+        services: {
+          tokenMeter: Boolean(getTokenMeter()),
+          compaction: Boolean(getCompaction()),
+          toolResultPruner: Boolean(getPruner()),
+          spillStore: Boolean(getSpillStore()),
+        },
+        coopMode: {
+          tokenStride: companions.tokenStride,
+          anchoredPreset: companions.anchoredPreset,
+          readDedupDeferred: Boolean(config.cooperateWithTokenStride && companions.tokenStride),
+        },
+        compactionErrors,
       },
-      compactionErrors,
-    },
-    uiConfig: {
-      defaultLocale: config.dashboardDefaultLocale,
-      pageSize: config.dashboardPageSize,
-    },
-  })
+      uiConfig: {
+        defaultLocale: config.dashboardDefaultLocale,
+        pageSize: config.dashboardPageSize,
+      },
+    }
+  }
 
   // 7a. Official DSH 0.3 authenticated Fetch route (/api/dsh-token-governor) — works over Electron Desktop IPC AND dsh web HTTP.
   ctx.inject(['connection'], (connCtx) => {

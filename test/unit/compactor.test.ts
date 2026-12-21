@@ -421,8 +421,18 @@ describe('Discrete watermark compactor & balanced span selection', () => {
     expect(warn).toHaveBeenCalled()
 
     // Direct guard branches on pruneOldToolResultsBuiltIn: short node list, stale length, retain-all, & already below targetTokens
-    expect(await pruneOldToolResultsBuiltIn(session, [{ seq: seq(0), tokens: 100 }], 100, 50, 20)).toBe(0)
-    expect(await pruneOldToolResultsBuiltIn(session, [{ seq: seq(0), tokens: 100 }, { seq: seq(1), tokens: 100 }, { seq: seq(2), tokens: 100 }], 300, 50, 20)).toBe(0)
+    const zeroPrune = { charsRemoved: 0, imagesOffloaded: 0, imageTokensSaved: 0 }
+    expect(await pruneOldToolResultsBuiltIn(session, [{ seq: seq(0), tokens: 100 }], 100, 50, 20, 0)).toEqual(zeroPrune)
+    expect(
+      await pruneOldToolResultsBuiltIn(
+        session,
+        [{ seq: seq(0), tokens: 100 }, { seq: seq(1), tokens: 100 }, { seq: seq(2), tokens: 100 }],
+        300,
+        50,
+        20,
+        0,
+      ),
+    ).toEqual(zeroPrune)
     expect(
       await pruneOldToolResultsBuiltIn(
         session,
@@ -430,8 +440,9 @@ describe('Discrete watermark compactor & balanced span selection', () => {
         700,
         100,
         999_999,
+        0,
       ),
-    ).toBe(0)
+    ).toEqual(zeroPrune)
     expect(
       await pruneOldToolResultsBuiltIn(
         session,
@@ -439,7 +450,81 @@ describe('Discrete watermark compactor & balanced span selection', () => {
         500,
         1000,
         100,
+        0,
       ),
-    ).toBe(0)
+    ).toEqual(zeroPrune)
+  })
+
+  it('offloads stale multimodal images outside retainImageSteps even when tokenMeter is absent', async () => {
+    const cfg = Config({ maxContextTokens: 100_000, retainRecentTokens: 20_000, retainImageSteps: 2 })
+    const ledger = new TelemetryLedger()
+    const stats = ledger.getOrCreate('session-img-offload')
+    stats.lastPromptTokens = 210_000 // Real provider pressure > 100K ceiling, with NO tokenMeter!
+
+    const staleImgEv = {
+      seq: seq(2),
+      time: 2,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'tool',
+          toolCallId: 'img_1',
+          content: [
+            { type: 'text', text: '<path>C:\\shots\\old-slide.png</path>' },
+            { type: 'image', url: 'data:image/png;base64,AAA' },
+          ],
+        },
+      },
+    } as unknown as SessionEvent
+    const recentImgEv = {
+      seq: seq(6),
+      time: 6,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 3,
+        message: {
+          role: 'tool',
+          toolCallId: 'img_2',
+          content: [{ type: 'image', url: 'data:image/png;base64,BBB' }],
+        },
+      },
+    } as unknown as SessionEvent
+
+    const events = [
+      ev(0, 'system/message'),
+      ev(1, 'assistant/message', 1),
+      staleImgEv,
+      ev(3, 'assistant/message', 0),
+      ev(4, 'user/message'),
+      ev(5, 'assistant/message', 1),
+      recentImgEv,
+    ]
+    const appended: unknown[] = []
+    const session = makeFakeSession(events, [0])
+    ;(session as unknown as { append: (inputs: readonly unknown[]) => unknown[] }).append = vi.fn((inputs: readonly unknown[]) => {
+      appended.push(inputs)
+      return []
+    })
+
+    // tokenMeter is intentionally undefined -> fallback uses stats.lastPromptTokens + synthesizeSurfaceNodes!
+    const res = await governPreStepCompaction(
+      {},
+      { session, options: {} },
+      cfg,
+      stats,
+      new Set(),
+      new AbortController().signal,
+    )
+
+    expect(res.imagesOffloaded).toBe(1)
+    expect(stats.imagesOffloaded).toBe(1)
+    expect(appended).toHaveLength(1)
+    const batch = appended[0] as { type: string; surfaceOp?: { startSeq: number }; data?: { message?: { content?: { text?: string }[] } } }[]
+    expect(batch[0]?.type).toBe('compaction/prune')
+    expect(batch[1]?.surfaceOp?.startSeq).toBe(2)
+    expect(batch[1]?.data?.message?.content?.[0]?.text).toContain('old-slide.png')
   })
 })

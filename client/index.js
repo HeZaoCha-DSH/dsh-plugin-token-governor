@@ -42,6 +42,9 @@ window.__ModuleLoader__.load({
         healthSubagent: '子代理占比',
         healthDays: '统计天数',
         healthDaysVal: '{n} 天',
+        healthCoop: '运行模式',
+        coopStride: '协同 (Token Stride)',
+        coopStandalone: '独立全量',
         breakdownTitle: '各治理机制复利节省拆解',
         trendTitle: '近 30 天每日单次均耗与 KV 缓存命中趋势',
         legBase: '基线均耗',
@@ -119,6 +122,9 @@ window.__ModuleLoader__.load({
         healthSubagent: 'Subagent Share',
         healthDays: 'Active Days',
         healthDaysVal: '{n}d',
+        healthCoop: 'Mode',
+        coopStride: 'Co-op (Token Stride)',
+        coopStandalone: 'Standalone',
         breakdownTitle: 'Compounded Savings Breakdown by Mechanism',
         trendTitle: '30-Day Daily Avg Tokens/Call & KV Cache Trend',
         legBase: 'Baseline Avg',
@@ -526,12 +532,15 @@ window.__ModuleLoader__.load({
 
       const pill = (text, bg, fg) => h('span', { style: { display: 'inline-block', padding: '2px 7px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: bg, color: fg } }, text)
 
+      const coop = report.runtimeDiagnostics?.coopMode
       const healthStrip = h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 14, alignItems: 'center', padding: '9px 12px', borderRadius: 8, border: `1px solid ${STROKE}`, fontSize: 12 } },
         h('span', null, `${dict.healthSpill}: `, h('strong', null, `${spillRate.toFixed(1)}% `), pill(spillHealthy ? dict.healthHealthy : dict.healthRelaxed, spillHealthy ? 'rgba(16,185,129,0.16)' : 'rgba(245,158,11,0.18)', spillHealthy ? '#10b981' : '#f59e0b'), ` · ${fmt(dict.healthRelaxCount, { n: after.adaptiveRelaxations || 0 })}`),
         h('span', { style: { color: TEXT_MUT } }, '|'),
         h('span', null, `${dict.healthSubagent}: `, h('strong', null, `${subShare}%`), ` (${overall.subagentSessions || 0}/${overall.sessions || 0})`),
         h('span', { style: { color: TEXT_MUT } }, '|'),
         h('span', null, `${dict.healthDays}: `, h('strong', null, fmt(dict.healthDaysVal, { n: (report.daily || []).length }))),
+        coop ? h('span', { style: { color: TEXT_MUT } }, '|') : null,
+        coop ? h('span', null, `${dict.healthCoop}: `, pill(coop.tokenStride ? dict.coopStride : dict.coopStandalone, coop.tokenStride ? 'rgba(59,130,246,0.16)' : 'rgba(16,185,129,0.16)', coop.tokenStride ? ACCENT_INFO : ACCENT_GOOD)) : null,
       )
 
       const totalBreak = Math.max(1, sb.totalCompoundedTokens || 0)
