@@ -67,6 +67,15 @@ function sanitizeDisplayId(id: string): string {
   let out = ''
   for (let i = 0; i < id.length && out.length < 128; i += 1) {
     const code = id.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < id.length) {
+      const low = id.charCodeAt(i + 1)
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        if (out.length + 2 > 128) break
+        out += id[i]! + id[i + 1]!
+        i += 1
+        continue
+      }
+    }
     if (code > 0x1f && code !== 0x7f) out += id[i]!
   }
   return out || 'unknown'

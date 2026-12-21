@@ -269,4 +269,39 @@ describe('Unicode code-point slicer & spill integration', () => {
     expect(text).toContain('diff --git a/src/auth.ts b/src/auth.ts')
     expect(text).toMatch(/\[L\d+\] FAIL test\/auth\.spec\.ts/u)
   })
+
+  it('aligns cuts to line/CRLF/ANSI boundaries, avoids lone surrogates in labels, and emits pure-ASCII markers', async () => {
+    // 1. Surrogate pair at maxLen boundary in sanitizeInlineLabel must never leave a lone surrogate.
+    const labelWithEmoji = `${'a'.repeat(9)}🚀tail`
+    const sanitized = sanitizeInlineLabel(labelWithEmoji, 10)
+    expect(hasLoneSurrogate(sanitized)).toBe(false)
+    expect(sanitized).toBe('a'.repeat(9))
+
+    // 2. CRLF lines + ANSI CSI color codes near head/tail boundaries must not leave bare '\r' or split '\x1b['.
+    const lines = Array.from({ length: 60 }, (_, i) => `\x1b[32mLINE-${String(i + 1).padStart(2, '0')}: 中文内容 ${'x'.repeat(28)}\x1b[0m`)
+    const crlfPayload = lines.join('\r\n')
+    const out = await sliceToolResultContent([{ type: 'text', text: crlfPayload }], {
+      maxChars: 900,
+      headChars: 245, // intentionally lands mid-line / near ANSI & CRLF
+      tailChars: 245,
+      toolName: 'bash',
+      callId: 'c-crlf-ansi',
+    })
+    expect(out.changed).toBe(true)
+    const text = (out.content[0] as { type: 'text'; text: string }).text
+    expect(hasLoneSurrogate(text)).toBe(false)
+    // Marker must be pure ASCII (no Unicode ellipsis or em-dash that garbles on CP936/GBK consoles)
+    expect(text).toContain('... [dsh-token-governor: omitted ')
+    expect(text).not.toContain('…')
+    expect(text).not.toContain('—')
+    // Must not leave a dangling bare '\r' immediately before the '\n\n... [dsh-token-governor:' marker
+    expect(text).not.toMatch(/\r\n\n\.\.\. \[dsh-token-governor:/u)
+    // Head before marker must end cleanly at a complete ANSI reset '\x1b[0m', never mid-escape
+    const markerIdx = text.indexOf('\n\n... [dsh-token-governor:')
+    expect(markerIdx).toBeGreaterThan(0)
+    expect(text.slice(0, markerIdx).endsWith('\x1b[0m')).toBe(true)
+    // Tail after marker must start cleanly at the beginning of a complete line
+    const tailPart = text.slice(text.indexOf('] ...\n\n') + 7)
+    expect(tailPart.startsWith('\x1b[32mLINE-')).toBe(true)
+  })
 })

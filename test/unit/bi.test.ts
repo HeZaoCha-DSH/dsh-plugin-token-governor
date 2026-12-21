@@ -516,6 +516,8 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(fbRow?.sessionTitle).toBe('MyApp (nofiles-)')
 
     const csv = renderBiCsv(report)
+    expect(csv.startsWith('\uFEFF')).toBe(true)
+    expect(csv).toContain('\r\n')
     expect(csv).toContain('session_title')
     expect(csv).toContain('est_saved_cny')
     expect(csv).toContain('分析本项目 架构')
@@ -524,5 +526,63 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     expect(html).toContain('会话名称')
     expect(html).toContain('已节省')
     expect(html).toContain('实耗费用')
+  })
+
+  it('decodes multi-byte UTF-8 split across ZSTD frames cleanly and truncates emoji titles without lone surrogates', async () => {
+    // 1. Split a 3-byte Chinese UTF-8 character ('中' = 0xE4 0xB8 0xAD) right across two ZSTD frames!
+    const rawHeader = Buffer.from(
+      `${JSON.stringify({ id: 'split-utf8', createdAt: Date.parse('2026-12-20T00:00:00Z'), cwd: '/work/中文项目' })}\n`,
+      'utf8',
+    )
+    const cjkIdx = rawHeader.indexOf(Buffer.from('中', 'utf8'))
+    expect(cjkIdx).toBeGreaterThan(0)
+    const f1 = zstdCompressSync(rawHeader.subarray(0, cjkIdx + 1)) // ends with 0xE4
+    const f2 = zstdCompressSync(rawHeader.subarray(cjkIdx + 1)) // starts with 0xB8 0xAD
+    const f3 = zstdCompressSync(
+      Buffer.from(
+        `${JSON.stringify({ type: 'assistant/message', time: Date.parse('2026-12-20T00:01:00Z'), data: { usage: { inputTokens: 100, outputTokens: 20 } } })}\n`,
+        'utf8',
+      ),
+    )
+    const acc = createLineAccumulator()
+    const res = parseMultiFrameZstd(Buffer.concat([f1, f2, f3]), acc)
+    expect(res.ok).toBe(true)
+    expect(acc.workspace).toBe('/work/中文项目')
+    expect(acc.workspace).not.toContain('\uFFFD')
+    expect(acc.calls).toBe(1)
+
+    // 2. Session title with emoji at the 79-char truncation boundary must not produce a lone surrogate
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-bi-emoji-title-'))
+    const projDir = join(dir, 'proj')
+    await mkdir(projDir, { recursive: true })
+    tempDirs.push(dir)
+    await writeFile(
+      join(dir, 's.jsonl'),
+      [
+        JSON.stringify({ id: 'session-emoji-1', createdAt: Date.parse('2026-12-20T00:00:00Z'), cwd: '/w' }),
+        JSON.stringify({ type: 'assistant/message', time: Date.parse('2026-12-20T00:01:00Z'), data: { usage: { inputTokens: 100, outputTokens: 20 } } }),
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(projDir, 'session-emoji-1.json'),
+      JSON.stringify({ record: { rows: { title: { val: `${'a'.repeat(78)}🚀额外后缀内容` } } } }),
+      'utf8',
+    )
+    const report = await buildBiReport({ sessionsDir: dir, ledgerPath: null, scanCachePath: null, projCacheDir: projDir })
+    const title = report.topSessions[0]?.sessionTitle ?? ''
+    expect(title.endsWith('…')).toBe(true)
+    expect(title).toContain('🚀')
+    // Verify zero lone UTF-16 surrogates
+    for (let i = 0; i < title.length; i += 1) {
+      const c = title.charCodeAt(i)
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = title.charCodeAt(i + 1)
+        expect(next >= 0xdc00 && next <= 0xdfff).toBe(true)
+        i += 1
+      } else {
+        expect(c >= 0xdc00 && c <= 0xdfff).toBe(false)
+      }
+    }
   })
 })

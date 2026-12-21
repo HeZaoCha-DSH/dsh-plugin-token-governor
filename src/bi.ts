@@ -22,6 +22,7 @@ import {
   toLedgerRecord,
   type LedgerRecord,
 } from './ledger-store.js'
+import { sliceHeadCodePoints } from './slicer.js'
 import { CHARS_PER_TOKEN_ESTIMATE, type SessionStats } from './telemetry.js'
 
 const MAX_SCAN_DEPTH = 4
@@ -281,7 +282,8 @@ function cleanTitleText(raw: unknown): string {
   if (typeof raw !== 'string') return ''
   const collapsed = raw.replace(/\s+/gu, ' ').trim()
   if (collapsed.length === 0) return ''
-  return collapsed.length > 80 ? `${collapsed.slice(0, 79)}…` : collapsed
+  const head = sliceHeadCodePoints(collapsed, 79)
+  return head.length < collapsed.length ? `${head}…` : collapsed
 }
 
 function workspaceBasename(workspace: string): string {
@@ -992,7 +994,8 @@ export function renderBiCsv(report: BiReport): string {
         .join(','),
     )
   }
-  return `${lines.join('\n')}\n`
+  // Prepend UTF-8 BOM and use RFC 4180 CRLF so Windows Excel opens CJK session titles without GBK mojibake.
+  return `\uFEFF${lines.join('\r\n')}\r\n`
 }
 
 function escapeHtml(text: string): string {
@@ -1538,15 +1541,15 @@ function download(name, mime, text){
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
-document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json', JSON.stringify(REPORT, null, 2)));
+document.getElementById('btn-json').addEventListener('click', () => download('dsh-token-governor-bi.json', 'application/json;charset=utf-8', JSON.stringify(REPORT, null, 2)));
 document.getElementById('btn-csv').addEventListener('click', () => {
   const cols = ['sessionId','sessionTitle','date','governed','isSubagent','workspace','calls','totalTokens','avgTokensPerCall','peakPromptTokens','cacheHitRate','spilledResults','spillReReads','adaptiveRelaxations','imagesOffloaded','llmRetries','compoundedTokensSaved','estSavedUsd','estSavedCny','estCostUsd','estCostCny'];
   const csv = [cols.join(',')].concat(REPORT.topSessions.map(r => cols.map(c => {
     let s = String(r[c] ?? '');
     if (/^[\\t\\r\\n]|^\\s*[=+\\-@]/.test(s)) s = "'" + s;
     return /[",\\r\\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-  }).join(','))).join('\\n');
-  download('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', csv);
+  }).join(','))).join('\\r\\n') + '\\r\\n';
+  download('dsh-token-governor-bi.csv', 'text/csv;charset=utf-8', '\\uFEFF' + csv);
 });
 applyLang();
 </script>
