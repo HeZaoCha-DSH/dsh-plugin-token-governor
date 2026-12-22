@@ -1,4 +1,4 @@
-import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionEventInput, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Config } from './config.js'
 import type { SessionStats } from './telemetry.js'
 
@@ -326,7 +326,7 @@ export async function pruneOldToolResultsBuiltIn(
   let charsRemoved = 0
   let imagesOffloaded = 0
   let imageTokensSaved = 0
-  const appendFn = (session as unknown as { append(inputs: readonly Record<string, unknown>[]): unknown }).append.bind(session)
+  const appendFn = session.append.bind(session)
 
   for (let i = 0; i <= maxIdx; i += 1) {
     const canPruneText = i <= textCutoffIdx && (targetTokens <= 0 || estRemaining > targetTokens)
@@ -369,31 +369,25 @@ export async function pruneOldToolResultsBuiltIn(
       if (savedChars < 500) continue
     }
 
-    const shadowedTokenCount = Math.max(1, offloadImg ? Math.max(node.tokens, savedImgTok) : node.tokens)
     try {
-      appendFn([
+      // Official DSH 0.3 Session.append positional tuple contract (`SessionEventInput`):
+      // `[type, data, { surfaceOp, sourceEventSeqs }]`.
+      const replaceTuple: SessionEventInput = [
+        'tool/result',
         {
-          type: 'compaction/prune',
-          data: {
-            shadowedRange: { start: node.seq, end: node.seq },
-            shadowedSeqs: [node.seq],
-            shadowedTokenCount,
-          },
+          turn: data.turn ?? 0,
+          step: data.step ?? 0,
+          message: {
+            ...data.message,
+            content: [{ type: 'text', text: stubText }],
+          } as unknown as SessionEvent<'tool/result'>['data']['message'],
         },
         {
-          type: 'tool/result',
           surfaceOp: { op: 'replace', startSeq: node.seq, endSeq: node.seq },
           sourceEventSeqs: [node.seq],
-          data: {
-            turn: data.turn ?? 0,
-            step: data.step ?? 0,
-            message: {
-              ...data.message,
-              content: [{ type: 'text', text: stubText }],
-            },
-          },
         },
-      ])
+      ]
+      appendFn([replaceTuple])
       if (offloadImg) {
         imagesOffloaded += info.imageCount
         imageTokensSaved += savedImgTok

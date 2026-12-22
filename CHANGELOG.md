@@ -5,6 +5,11 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-22
+
+### Fixed
+- **Critical (Real DSH 0.3 High-Watermark Pruning & Image Offloading)**: Fixed `pruneOldToolResultsBuiltIn` in `src/compactor.ts` to call `session.append` with the official DSH 0.3 `SessionEventInput` positional tuple (`['tool/result', data, { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs }]`) instead of an object literal, resolving silent 100% rejection on real DSH 0.3 hosts that previously left 30–37 stale screenshots and 400K–495K contexts unpruned.
+
 ## [1.8.0] - 2026-12-22
 
 ### Added
