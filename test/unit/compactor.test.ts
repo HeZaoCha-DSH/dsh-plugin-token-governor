@@ -391,10 +391,11 @@ describe('Discrete watermark compactor & balanced span selection', () => {
     )
 
     expect(appendedBatches.length).toBe(1)
-    const batch = appendedBatches[0] as { type: string; surfaceOp?: { op: string; startSeq: number; endSeq: number } }[]
-    expect(batch[0]?.type).toBe('compaction/prune')
-    expect(batch[1]?.type).toBe('tool/result')
-    expect(batch[1]?.surfaceOp).toEqual({ op: 'replace', startSeq: 4, endSeq: 4 })
+    const batch = appendedBatches[0] as [string, Record<string, unknown>, { surfaceOp?: { op: string; startSeq: number; endSeq: number }; sourceEventSeqs?: number[] }][]
+    expect(Array.isArray(batch[0])).toBe(true)
+    expect(batch[0]?.[0]).toBe('tool/result')
+    expect(batch[0]?.[2]?.surfaceOp).toEqual({ op: 'replace', startSeq: 4, endSeq: 4 })
+    expect(batch[0]?.[2]?.sourceEventSeqs).toEqual([4])
     expect(res.prunedChars).toBeGreaterThan(10_000)
     expect(res.compactedTokens).toBe(55_000)
     expect(onSurfaceMutated).toHaveBeenCalled()
@@ -522,9 +523,11 @@ describe('Discrete watermark compactor & balanced span selection', () => {
     expect(res.imagesOffloaded).toBe(1)
     expect(stats.imagesOffloaded).toBe(1)
     expect(appended).toHaveLength(1)
-    const batch = appended[0] as { type: string; surfaceOp?: { startSeq: number }; data?: { message?: { content?: { text?: string }[] } } }[]
-    expect(batch[0]?.type).toBe('compaction/prune')
-    expect(batch[1]?.surfaceOp?.startSeq).toBe(2)
-    expect(batch[1]?.data?.message?.content?.[0]?.text).toContain('old-slide.png')
+    const batch = appended[0] as [string, { message?: { content?: { text?: string }[] } }, { surfaceOp?: { op: string; startSeq: number; endSeq: number }; sourceEventSeqs?: number[] }][]
+    expect(Array.isArray(batch[0])).toBe(true)
+    expect(batch[0]?.[0]).toBe('tool/result')
+    expect(batch[0]?.[2]?.surfaceOp).toEqual({ op: 'replace', startSeq: 2, endSeq: 2 })
+    expect(batch[0]?.[2]?.sourceEventSeqs).toEqual([2])
+    expect(batch[0]?.[1]?.message?.content?.[0]?.text).toContain('old-slide.png')
   })
 })
