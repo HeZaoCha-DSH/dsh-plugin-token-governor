@@ -108,8 +108,17 @@ const MAX_READ_CACHE_PER_SESSION = 128
 const STRIDE_SAFETY_NET_CHARS = 40_000
 const CONSECUTIVE_FAIL_NUDGE_THRESHOLD = 2
 const CONSECUTIVE_READ_DELEGATION_THRESHOLD = 8
+const SOLO_ROOT_STEP_DELEGATION_THRESHOLD = 12
+const SOLO_ROOT_CALLS_DELEGATION_THRESHOLD = 15
 const STALE_PLAN_STEP_GAP = 15
 const WRITE_MUTATION_TOOLS = new Set(['edit', 'write', 'apply_patch', 'multi_edit', 'replace_file_content'])
+const DELEGATION_TOOLS = new Set([
+  'subagent',
+  'subagent_fork',
+  'team_task_create',
+  'team_task_update',
+  'workflow',
+])
 const READ_EXPLORATION_TOOLS = new Set([
   'read',
   'grep',
@@ -120,15 +129,27 @@ const READ_EXPLORATION_TOOLS = new Set([
   'stride_batch_read',
 ])
 
-function createDelegationNudge(readCount: number): UserMessage {
-  const summary = `Parallel delegation suggestion after ${readCount} read-only steps`
+function createDelegationNudge(detail: {
+  reads: number
+  totalCalls: number
+  step: number
+  teamMode: boolean
+}): UserMessage {
+  const triggerDesc =
+    detail.reads >= CONSECUTIVE_READ_DELEGATION_THRESHOLD
+      ? `${detail.reads} consecutive read-only exploration steps`
+      : `${detail.step} steps (${detail.totalCalls} tool calls) solo in the root session`
+  const teamHint = detail.teamMode
+    ? ' Team collaboration is enabled: decompose independent tracks on the task board (team_task_create) and spawn parallel subagents (subagent) with appropriate model/reasoning depth.'
+    : ' For independent recon, module checks, or reviews, spawn small, bounded parallel subagent tasks (target 5-15 steps each with explicit deliverables and right-sized reasoning depth).'
+  const summary = `Parallel delegation suggestion after ${triggerDesc}`
   const msg: UserMessage = {
     id: `gov-deleg-${randomUUID()}` as MessageId,
     role: 'user',
     content: [
       {
         type: 'text',
-        text: `[Context Governor Notice] You have executed ${readCount} consecutive read-only exploration steps in the root session without delegating. For independent recon, module analysis, or reviews, spawn small, bounded parallel subagent tasks (target 5-15 steps each with explicit deliverables) to save root reasoning tokens.`,
+        text: `[Context Governor Notice] You have executed ${triggerDesc} without delegating.${teamHint} Keep the root session focused on high-level synthesis to save tokens.`,
       },
     ],
     source: {
@@ -345,7 +366,8 @@ export function apply(ctx: Context, config: Config): void {
   const toolSpillHealth = new Map<string, { spills: number; reReads: number; scale: number }>()
   const sessionReadCache = new WeakMap<Session, Map<string, { hash: string; chars: number }>>()
   const consecutiveToolFailures = new WeakMap<Session, { tool: string; count: number; nudged: boolean }>()
-  const explorationState = new WeakMap<Session, { reads: number; usedSubagent: boolean; nudged: boolean }>()
+  const explorationState = new WeakMap<Session, { reads: number; totalCalls: number; usedSubagent: boolean; nudged: boolean }>()
+  const teamModeEnabled = new WeakMap<Session, boolean>()
   const lastPlanUpdateStep = new WeakMap<Session, number>()
   let compactionErrors = 0
 
@@ -533,10 +555,11 @@ export function apply(ctx: Context, config: Config): void {
       if (session !== undefined) {
         let exp = explorationState.get(session)
         if (exp === undefined) {
-          exp = { reads: 0, usedSubagent: false, nudged: false }
+          exp = { reads: 0, totalCalls: 0, usedSubagent: false, nudged: false }
           explorationState.set(session, exp)
         }
-        if (exec.name === 'subagent' || exec.name === 'subagent_fork') {
+        exp.totalCalls += 1
+        if (DELEGATION_TOOLS.has(exec.name)) {
           exp.usedSubagent = true
           exp.reads = 0
         } else if (READ_EXPLORATION_TOOLS.has(exec.name)) {
@@ -751,12 +774,20 @@ export function apply(ctx: Context, config: Config): void {
       const expState = !isSub ? explorationState.get(agent.session) : undefined
       if (
         expState !== undefined &&
-        expState.reads >= CONSECUTIVE_READ_DELEGATION_THRESHOLD &&
         !expState.usedSubagent &&
-        !expState.nudged
+        !expState.nudged &&
+        (expState.reads >= CONSECUTIVE_READ_DELEGATION_THRESHOLD ||
+          (step >= SOLO_ROOT_STEP_DELEGATION_THRESHOLD && expState.totalCalls >= SOLO_ROOT_CALLS_DELEGATION_THRESHOLD))
       ) {
         expState.nudged = true
-        extraNotices.push(createDelegationNudge(expState.reads))
+        extraNotices.push(
+          createDelegationNudge({
+            reads: expState.reads,
+            totalCalls: expState.totalCalls,
+            step,
+            teamMode: teamModeEnabled.get(agent.session) === true,
+          }),
+        )
       }
       const failState = consecutiveToolFailures.get(agent.session)
       if (failState !== undefined && failState.count >= CONSECUTIVE_FAIL_NUDGE_THRESHOLD && !failState.nudged) {
@@ -827,6 +858,8 @@ export function apply(ctx: Context, config: Config): void {
     } else if (evType === 'compaction/end') {
       const hasError = (event.data as { error?: unknown } | undefined)?.error !== undefined
       if (!hasError) ledger.recordCompactionEnd(session.id)
+    } else if (evType === 'team/mode') {
+      teamModeEnabled.set(session, Boolean((event.data as { enabled?: boolean } | undefined)?.enabled))
     } else if (evType === 'todo/write' || evType === 'goal/change') {
       lastPlanUpdateStep.set(session, ledger.peek(session.id)?.steps ?? 0)
     } else if (evType === 'llm/retry') {

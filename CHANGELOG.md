@@ -5,6 +5,11 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.2] - 2026-12-24
+
+### Fixed
+- **Cumulative Mixed-Tool & Team-Aware Delegation Nudge**: Upgraded the parallel delegation reminder so mixed `read` + `pwsh` + `write` solo root sessions (reaching `>= 12` steps and `>= 15` tool calls without calling `subagent`, `subagent_fork`, `team_task_*`, or `workflow`) receive a cache-safe tail nudge instead of resetting to zero on non-read tools; automatically tailors guidance to `team_task_create` + `subagent` when `team/mode` is enabled.
+
 ## [1.8.1] - 2026-12-22
 
 ### Fixed

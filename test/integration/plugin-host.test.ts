@@ -1283,6 +1283,34 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
       async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
     )
 
+    // 6. Cumulative mixed-tool solo root delegation nudge when team/mode is enabled (read + pwsh alternating!)
+    const teamRootAgent = makeAgent('root-team-solo-1')
+    ;(ctx.emit as (...args: unknown[]) => void)('session/event', teamRootAgent.session, {
+      seq: 1 as SessionSeq,
+      time: Date.now(),
+      type: 'team/mode',
+      data: { enabled: true },
+    } as unknown as SessionEvent)
+    for (let i = 0; i < 15; i += 1) {
+      const toolName = i % 2 === 0 ? 'read' : 'pwsh'
+      await ctx.waterfall(
+        'tools/post-execute',
+        { name: toolName, callId: `m-${i}`, agent: teamRootAgent, signal } as unknown as ToolExecution,
+        { content: [{ type: 'text', text: 'ok' }] } as ToolExecutionResult,
+        async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+      )
+    }
+    const teamStep12 = await ctx.waterfall(
+      'agent/pre-step',
+      { agent: teamRootAgent, messages: [userMsg('continue')], turn: 1, step: 12, signal, modelSelection: teamRootAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('continue')] }),
+    )
+    expect(teamStep12.kind).toBe('enter')
+    if (teamStep12.kind === 'enter') {
+      const texts = teamStep12.messages.map((m) => (m.content[0]?.type === 'text' ? m.content[0].text : ''))
+      expect(texts.some((t) => t.includes('12 steps (15 tool calls) solo') && t.includes('team_task_create'))).toBe(true)
+    }
+
     await fork.dispose()
   })
 })
