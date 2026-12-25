@@ -24,6 +24,8 @@ describe('Config schema and invariants', () => {
     expect(cfg.stepDownAfterSteps).toBe(18)
     expect(cfg.warnTurnSteps).toBe(40)
     expect(cfg.maxTurnSteps).toBe(120)
+    expect(cfg.fullPowerMode).toBe('auto')
+    expect(cfg.autoPromptTeamMode).toBe(true)
     expect(() => assertValidConfig(cfg)).not.toThrow()
   })
 

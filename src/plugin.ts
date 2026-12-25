@@ -7,7 +7,7 @@ import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-ag
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { MessageId, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { PostToolDecision, PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { buildBiReport, renderBiCsv, renderBiHtml, type PricingConfig } from './bi.js'
 import { type Config, assertValidConfig, type EffortOverride } from './config.js'
 import {
@@ -82,6 +82,180 @@ interface MinimalLlmRuntime {
 
 interface FullCompactionEngine extends MinimalCompactionEngine {
   compactNow?(agent: Agent, signal: AbortSignal, sourceCommandId?: unknown): Promise<{ shadowedTokenCount: number } | null>
+}
+
+interface MinimalAgentTeamsService {
+  isEnabled?(agent: Agent): boolean
+  setEnabled?(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
+}
+
+interface MinimalUserQuestionsService {
+  ask?(request: {
+    agent?: Agent
+    signal?: AbortSignal
+    timeoutMs?: number
+    questions: readonly {
+      id: string
+      question: string
+      header?: string
+      multiSelect?: boolean
+      options?: readonly { label: string; description?: string }[]
+    }[]
+  }): Promise<{ answers?: readonly { id: string; selected?: readonly string[]; custom?: string }[] }>
+}
+
+export interface FullPowerSessionEntry {
+  enabled: boolean
+  source: 'intent' | 'command' | 'config'
+  updatedAt: number
+}
+
+const SHARED_FULL_POWER_SYMBOL = Symbol.for('dsh.harness.fullPowerSessions')
+const MAX_SHARED_FULL_POWER_SESSIONS = 256
+const TEAM_PROMPT_APPROVE_PREFIX = '开启团队模式'
+
+export function getFullPowerStore(): Map<string, FullPowerSessionEntry> {
+  const g = globalThis as Record<symbol, unknown>
+  let store = g[SHARED_FULL_POWER_SYMBOL]
+  if (!(store instanceof Map)) {
+    store = new Map<string, FullPowerSessionEntry>()
+    g[SHARED_FULL_POWER_SYMBOL] = store
+  }
+  return store as Map<string, FullPowerSessionEntry>
+}
+
+export function setSharedFullPower(
+  sessionId: string,
+  enabled: boolean,
+  source: 'intent' | 'command' | 'config',
+): void {
+  const store = getFullPowerStore()
+  const existing = store.get(sessionId)
+  if (existing?.source === 'command' && source === 'intent') return
+  if (store.has(sessionId)) store.delete(sessionId)
+  while (store.size >= MAX_SHARED_FULL_POWER_SESSIONS) {
+    const oldest = store.keys().next().value
+    if (oldest === undefined) break
+    store.delete(oldest)
+  }
+  store.set(sessionId, { enabled, source, updatedAt: Date.now() })
+}
+
+export function detectFullPowerIntent(text: string): boolean | undefined {
+  const trimmed = text.trim().slice(0, 4096)
+  if (trimmed.length === 0) return undefined
+  const lower = trimmed.toLowerCase()
+  const negations = [
+    '不要满血',
+    '不用满血',
+    '无需满血',
+    '别用满血',
+    '别开满血',
+    '非满血',
+    'not full power',
+    'not full-power',
+    'without full power',
+    'avoid full power',
+  ]
+  if (negations.some((p) => lower.includes(p))) return undefined
+
+  const disables = [
+    '退出满血',
+    '关闭满血',
+    '取消满血',
+    '停止满血',
+    '回到标准模式',
+    '切换标准模式',
+    '省token模式',
+    '省 token 模式',
+    'disable full power',
+    'exit full power',
+    'normal mode',
+  ]
+  if (disables.some((p) => lower.includes(p))) return false
+
+  const enables = [
+    '满血模式',
+    '开启满血',
+    '满血运行',
+    '进入满血',
+    '切到满血',
+    '无限token',
+    '无限 token',
+    '不计token',
+    '不计 token',
+    '不计成本',
+    '不省token',
+    '不省 token',
+    '许愿模式',
+    '极致质量',
+    'full power',
+    'full-power',
+    'unlimited token',
+    'max quality mode',
+    '满血',
+  ]
+  if (enables.some((p) => lower.includes(p))) return true
+  return undefined
+}
+
+function extractUserMessagesText(messages: readonly UserMessage[]): string {
+  const parts: string[] = []
+  for (const msg of messages) {
+    const srcKind = (msg as { source?: { kind?: string } }).source?.kind
+    if (srcKind !== undefined && srcKind !== 'user') continue
+    if (!Array.isArray(msg.content)) continue
+    for (const block of msg.content) {
+      if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    }
+  }
+  return parts.join('\n').trim().slice(0, 4096)
+}
+
+export function shouldSuggestTeamMode(messages: readonly UserMessage[]): boolean {
+  const text = extractUserMessagesText(messages)
+  if (text.length === 0) return false
+  const lower = text.toLowerCase()
+  const declineCues = ['不要团队', '不用团队', '无需团队', '不用开团队', 'no team', 'without team', 'single agent']
+  if (declineCues.some((c) => lower.includes(c))) return false
+  const parallelCues = [
+    '并行',
+    '多模块',
+    '各个插件',
+    '所有插件',
+    '全面重构',
+    '智能体团队',
+    '子智能体',
+    '子代理',
+    '协同',
+    'parallel',
+    'multi-module',
+    'across plugins',
+    'agent team',
+    'subagent',
+  ]
+  if (!parallelCues.some((c) => lower.includes(c))) return false
+  const bulletCount = (text.match(/(?:^|\n)\s*(?:\d+\.|[-*])\s+/gu) ?? []).length
+  return Buffer.byteLength(text, 'utf8') >= 45 || bulletCount >= 2
+}
+
+export function validateSubagentToolArgs(
+  exec: Pick<ToolExecution, 'name'> & { arguments?: unknown; args?: unknown; input?: unknown },
+): string | undefined {
+  if (exec.name !== 'subagent' && exec.name !== 'subagent_fork') return undefined
+  const raw = exec.arguments ?? exec.args ?? exec.input
+  if (raw === null || raw === undefined || typeof raw !== 'object') return undefined
+  const rec = raw as Record<string, unknown>
+  const hasEffort = typeof rec.reasoning_effort === 'string' && rec.reasoning_effort.trim().length > 0
+  const hasModel = typeof rec.model === 'string' && rec.model.trim().length > 0
+  const hasProvider = typeof rec.provider === 'string' && rec.provider.trim().length > 0
+  if (hasEffort && (!hasProvider || !hasModel)) {
+    return '[Context Governor] Invalid subagent arguments: `reasoning_effort` requires both explicit `provider` and `model` verified from `list_subagent_models`. Retry without `reasoning_effort` to inherit defaults, or supply all three.'
+  }
+  if (hasModel && !hasProvider) {
+    return '[Context Governor] Invalid subagent arguments: `model` requires an explicit `provider` from `list_subagent_models`. Call `list_subagent_models` or omit both overrides.'
+  }
+  return undefined
 }
 
 interface StepDownRestoreState {
@@ -221,11 +395,27 @@ export function resolveCappedEffort(
   current: string | undefined,
   target: EffortOverride,
   supportedEfforts?: readonly { readonly id: ReasoningEffortId }[],
+  capUndefined = false,
 ): ReasoningEffortId | undefined {
   if (target === 'inherit') return undefined
-  const curRank = effortRank(current)
   const tgtRank = effortRank(target)
-  if (curRank === undefined || tgtRank === undefined || curRank <= tgtRank) return undefined
+  if (tgtRank === undefined) return undefined
+  let curRank = effortRank(current)
+  if (curRank === undefined) {
+    if (!capUndefined) return undefined
+    if (supportedEfforts !== undefined && supportedEfforts.length > 0) {
+      let maxRank = -1
+      for (const item of supportedEfforts) {
+        const r = effortRank(String(item.id))
+        if (r !== undefined && r > maxRank) maxRank = r
+      }
+      if (maxRank <= tgtRank) return undefined
+      curRank = maxRank
+    } else {
+      return tgtRank < EFFORT_RANK.max! ? (target as ReasoningEffortId) : undefined
+    }
+  }
+  if (curRank <= tgtRank) return undefined
 
   if (supportedEfforts !== undefined) {
     if (supportedEfforts.length === 0) return undefined
@@ -246,11 +436,12 @@ export function resolveCappedEffort(
 }
 
 async function applyAgentEffortCap(
-  ctx: Context,
+  llm: MinimalLlmRuntime | undefined,
   agent: Agent,
   target: EffortOverride,
   ledger: TelemetryLedger,
   signal?: AbortSignal,
+  capUndefined = false,
 ): Promise<{ provider: string; model: string; previousEffort: ReasoningEffortId | undefined; appliedEffort: ReasoningEffortId } | undefined> {
   if (target === 'inherit') return undefined
   const modelApi = (agent as { model?: { current?(): Readonly<ModelSelection> | undefined; select?(sel: Readonly<ModelSelection>): void } }).model
@@ -260,7 +451,6 @@ async function applyAgentEffortCap(
   if (current === undefined || !current.provider || !current.model) return undefined
 
   let info: MinimalLlmModelInfo | undefined
-  const llm = ctx.get?.('llm') as MinimalLlmRuntime | undefined
   if (llm?.resolveModelInfo !== undefined) {
     try {
       info = await llm.resolveModelInfo(current.provider, current.model, signal)
@@ -277,6 +467,7 @@ async function applyAgentEffortCap(
     effectiveCurrent !== undefined ? String(effectiveCurrent) : undefined,
     target,
     info?.reasoning?.efforts,
+    capUndefined,
   )
   if (chosen === undefined || signal?.aborted === true) return undefined
 
@@ -369,6 +560,8 @@ export function apply(ctx: Context, config: Config): void {
   const explorationState = new WeakMap<Session, { reads: number; totalCalls: number; usedSubagent: boolean; nudged: boolean }>()
   const teamModeEnabled = new WeakMap<Session, boolean>()
   const lastPlanUpdateStep = new WeakMap<Session, number>()
+  const cappedSubagents = new WeakSet<Session>()
+  const teamPromptedSessions = new WeakSet<Session>()
   let compactionErrors = 0
 
   const detectCompanionPlugins = (): { tokenStride: boolean; anchoredPreset: boolean } => {
@@ -522,23 +715,69 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  const getTokenMeter = (): MinimalTokenMeter | undefined =>
-    ctx.get?.('tokenMeter') as MinimalTokenMeter | undefined
-  const getPruner = (): MinimalToolResultPruner | undefined =>
-    ctx.get?.('toolResultPruner') as MinimalToolResultPruner | undefined
-  const getCompaction = (): FullCompactionEngine | undefined =>
-    ctx.get?.('compaction') as FullCompactionEngine | undefined
-  const getSpillStore = (): MinimalSpillStore | undefined =>
-    ctx.get?.('spillStore') as MinimalSpillStore | undefined
+  const resolveService = <T>(key: string, agent?: Agent): T | undefined => {
+    try {
+      const scoped = (agent as { ctx?: { get?: (k: string) => unknown } } | undefined)?.ctx?.get?.(key)
+      if (scoped !== undefined) return scoped as T
+    } catch {
+      // Fall back to host context when agent scope is unavailable.
+    }
+    return ctx.get?.(key) as T | undefined
+  }
+  const getTokenMeter = (agent?: Agent): MinimalTokenMeter | undefined =>
+    resolveService<MinimalTokenMeter>('tokenMeter', agent)
+  const getPruner = (agent?: Agent): MinimalToolResultPruner | undefined =>
+    resolveService<MinimalToolResultPruner>('toolResultPruner', agent)
+  const getCompaction = (agent?: Agent): FullCompactionEngine | undefined =>
+    resolveService<FullCompactionEngine>('compaction', agent)
+  const getSpillStore = (agent?: Agent): MinimalSpillStore | undefined =>
+    resolveService<MinimalSpillStore>('spillStore', agent)
+  const getLlm = (agent?: Agent): MinimalLlmRuntime | undefined =>
+    resolveService<MinimalLlmRuntime>('llm', agent)
+  const getAgentTeams = (agent?: Agent): MinimalAgentTeamsService | undefined =>
+    resolveService<MinimalAgentTeamsService>('agentTeams', agent)
+  const getUserQuestions = (agent?: Agent): MinimalUserQuestionsService | undefined =>
+    resolveService<MinimalUserQuestionsService>('userQuestions', agent)
 
-  // 1. Subagent reasoningEffort capping on agent/created via official DSH 0.3 AgentModel.select()
+  const isFullPowerActive = (session: Session): boolean => {
+    const store = getFullPowerStore()
+    const own = store.get(session.id)
+    if (own?.source === 'command') return own.enabled
+    if (config.fullPowerMode === 'on') return true
+    if (config.fullPowerMode === 'off') return false
+    if (own !== undefined) return own.enabled
+    const parentId = (session.header as { parentSession?: string } | undefined)?.parentSession
+    if (typeof parentId === 'string' && parentId.length > 0) {
+      return Boolean(store.get(parentId)?.enabled)
+    }
+    return false
+  }
+
+  const effectiveSubagentEffort = (session: Session): EffortOverride => {
+    if (config.subagentReasoningEffort === 'inherit') return 'inherit'
+    return isFullPowerActive(session) ? 'high' : config.subagentReasoningEffort
+  }
+
+  // 1. Subagent reasoningEffort capping on agent/created + defensive pre-execute subagent validation
   ctx.on('agent/created', async ({ agent, signal }: { agent: Agent; signal?: AbortSignal }): Promise<undefined> => {
     sessionAgents.set(agent.session, agent)
     const subagent = isSubagentSession(agent.session)
     if (subagent) ledger.getOrCreate(agent.session.id).isSubagent = true
     if (!config.enabled || !subagent) return undefined
-    await applyAgentEffortCap(ctx, agent, config.subagentReasoningEffort, ledger, signal)
+    cappedSubagents.add(agent.session)
+    await applyAgentEffortCap(getLlm(agent), agent, effectiveSubagentEffort(agent.session), ledger, signal, true)
     return undefined
+  })
+
+  ctx.on('tools/pre-execute', async (exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> => {
+    if (config.enabled) {
+      const denyReason = validateSubagentToolArgs(exec)
+      if (denyReason !== undefined) {
+        logWarn(ctx, `dsh-token-governor: blocked invalid ${exec.name} override arguments cleanly`)
+        return { kind: 'deny', reason: denyReason }
+      }
+    }
+    return next()
   })
 
   // 2. Real-time oversized tool-result slicing, read dedup & spill (tools/post-execute)
@@ -588,9 +827,10 @@ export function apply(ctx: Context, config: Config): void {
       const sourceBlocks = decision.content ?? result.content
       const sessionId = session?.id
       const coopStride = config.cooperateWithTokenStride && detectCompanionPlugins().tokenStride
+      const fullPower = session !== undefined ? isFullPowerActive(session) : false
 
-      // 2a. Same-session identical `read` deduplication (deferred automatically when dsh-token-stride is active).
-      if (exec.name === 'read' && config.deduplicateReads && !coopStride && session !== undefined) {
+      // 2a. Same-session identical `read` deduplication (deferred automatically when dsh-token-stride or Full-Power is active).
+      if (exec.name === 'read' && config.deduplicateReads && !coopStride && !fullPower && session !== undefined) {
         let joinedText = ''
         let textOnly = true
         for (const b of sourceBlocks) {
@@ -628,18 +868,19 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       // 2b. Tiered inline cap: dedicated cap for `read` (default 24K) vs general tools (default 20K);
-      // when cooperating with dsh-token-stride, elevate to a 40K safety-net ceiling to avoid double-slicing.
+      // Full-Power relaxes thresholds 4x (min 80K chars); dsh-token-stride uses 40K safety-net ceiling.
       const isRead = exec.name === 'read'
       const rawBaseMax = isRead ? config.maxReadToolResultChars : config.maxToolResultChars
       if (rawBaseMax <= 0) return decision
-      const baseMax = coopStride ? Math.max(rawBaseMax, STRIDE_SAFETY_NET_CHARS) : rawBaseMax
+      const tieredBase = coopStride ? Math.max(rawBaseMax, STRIDE_SAFETY_NET_CHARS) : rawBaseMax
+      const baseMax = fullPower ? Math.max(tieredBase * 4, 80_000) : tieredBase
 
       const scale = toolSpillHealth.get(exec.name)?.scale ?? 1
       const effMax = Math.round(baseMax * scale)
-      const effHead = isRead
+      const effHead = isRead || fullPower
         ? Math.min(Math.round(effMax * 0.58), Math.max(1024, effMax - 2048))
         : Math.round(config.toolResultHeadChars * scale)
-      const effTail = isRead
+      const effTail = isRead || fullPower
         ? Math.min(Math.round(effMax * 0.25), Math.max(512, effMax - effHead - 512))
         : Math.round(config.toolResultTailChars * scale)
 
@@ -651,7 +892,7 @@ export function apply(ctx: Context, config: Config): void {
           toolName: exec.name,
           callId: String(exec.callId),
           sessionId,
-          spillStore: getSpillStore(),
+          spillStore: getSpillStore(exec.agent),
           signal: exec.signal,
         })
 
@@ -699,7 +940,67 @@ export function apply(ctx: Context, config: Config): void {
 
       const stats = ledger.getOrCreate(agent.session.id)
       const isSub = isSubagentSession(agent.session)
-      if (isSub) stats.isSubagent = true
+      if (isSub) {
+        stats.isSubagent = true
+        if (!cappedSubagents.has(agent.session)) {
+          cappedSubagents.add(agent.session)
+          await applyAgentEffortCap(getLlm(agent), agent, effectiveSubagentEffort(agent.session), ledger, signal, true)
+        }
+      }
+
+      const fullPower = isFullPowerActive(agent.session)
+
+      // Request user permission via native DSH card before enabling Agent Team Mode on complex multi-module Step-1 tasks.
+      if (
+        !isSub &&
+        step === 1 &&
+        config.autoPromptTeamMode &&
+        !teamPromptedSessions.has(agent.session)
+      ) {
+        const agentTeams = getAgentTeams(agent)
+        const userQuestions = getUserQuestions(agent)
+        if (
+          agentTeams?.isEnabled?.(agent) === false &&
+          typeof agentTeams.setEnabled === 'function' &&
+          typeof userQuestions?.ask === 'function' &&
+          shouldSuggestTeamMode(decision.messages)
+        ) {
+          teamPromptedSessions.add(agent.session)
+          try {
+            const ans = await userQuestions.ask({
+              agent,
+              signal,
+              timeoutMs: 45_000,
+              questions: [
+                {
+                  id: 'enable_team_mode',
+                  header: '智能体团队协同 (高 Token 消耗提醒)',
+                  question:
+                    '检测到当前任务包含多模块/可并行子任务，而智能体团队模式（Agent Team）尚未开启。是否授权开启团队协同模式以提升并行效率？（注意：开启多智能体团队并行将显著增加 3x-5x Token 消耗）',
+                  multiSelect: false,
+                  options: [
+                    {
+                      label: '开启团队模式（知悉高 Token 消耗）',
+                      description: '立即启用 team_task_* 协同任务板与并行子智能体编排',
+                    },
+                    {
+                      label: '保持单主代理 + 按需委派（推荐省 Token）',
+                      description: '暂不开启团队模式，维持低 Token 预算执行',
+                    },
+                  ],
+                },
+              ],
+            })
+            const chosen = ans?.answers?.[0]?.selected?.[0] ?? ''
+            if (chosen.startsWith(TEAM_PROMPT_APPROVE_PREFIX)) {
+              await agentTeams.setEnabled(agent, true, signal)
+              teamModeEnabled.set(agent.session, true)
+            }
+          } catch {
+            // Non-interactive environments (NO_PROVIDER, timeout, cancel) proceed quietly.
+          }
+        }
+      }
 
       const effectiveMaxSteps = isSub ? config.subagentMaxTurnSteps : config.maxTurnSteps
       const effectiveWarnSteps = isSub ? config.subagentWarnTurnSteps : config.warnTurnSteps
@@ -721,12 +1022,26 @@ export function apply(ctx: Context, config: Config): void {
       const forcePrune = pendingManualPrunes.has(agent.session)
       if (forcePrune) pendingManualPrunes.delete(agent.session)
 
-      // Discrete watermark prune + balanced compaction inside the open turn.
+      const stepConfig: Config =
+        fullPower && config.maxContextTokens > 0
+          ? {
+              ...config,
+              maxContextTokens: Math.max(config.maxContextTokens, 220_000),
+              retainRecentTokens: Math.min(
+                Math.max(config.retainRecentTokens, 80_000),
+                Math.max(config.maxContextTokens, 220_000) - 1,
+              ),
+              subagentMaxContextTokens:
+                config.subagentMaxContextTokens > 0 ? Math.max(config.subagentMaxContextTokens, 160_000) : 0,
+            }
+          : config
+
+      // Discrete watermark prune + balanced compaction inside the open turn (resolving scoped isolated services).
       await governPreStepCompaction(
         {
-          tokenMeter: getTokenMeter(),
-          toolResultPruner: getPruner(),
-          compaction: getCompaction(),
+          tokenMeter: getTokenMeter(agent),
+          toolResultPruner: getPruner(agent),
+          compaction: getCompaction(agent),
           warn: (msg) => logWarn(ctx, msg),
           onSurfaceMutated: () => {
             sessionReadCache.delete(agent.session)
@@ -736,7 +1051,7 @@ export function apply(ctx: Context, config: Config): void {
           },
         },
         agent,
-        config,
+        stepConfig,
         stats,
         inFlightCompactions,
         signal,
@@ -746,14 +1061,16 @@ export function apply(ctx: Context, config: Config): void {
         },
       )
 
-      // Opt-in root turn reasoning step-down for subsequent steps (step > stepDownAfterSteps) via AgentModel.select().
-      if (
-        !isSubagentSession(agent.session) &&
+      // Opt-in root turn reasoning step-down for subsequent steps (skipped completely in Full-Power mode).
+      if (fullPower) {
+        if (stepDownRestores.has(agent.session)) restoreStepDown(agent.session)
+      } else if (
+        !isSub &&
         config.stepDownAfterSteps > 0 &&
         step >= config.stepDownAfterSteps &&
         !stepDownRestores.has(agent.session)
       ) {
-        const applied = await applyAgentEffortCap(ctx, agent, config.stepDownReasoningEffort, ledger, signal)
+        const applied = await applyAgentEffortCap(getLlm(agent), agent, config.stepDownReasoningEffort, ledger, signal)
         if (applied !== undefined) {
           stepDownRestores.set(agent.session, {
             provider: applied.provider,
@@ -862,6 +1179,26 @@ export function apply(ctx: Context, config: Config): void {
       teamModeEnabled.set(session, Boolean((event.data as { enabled?: boolean } | undefined)?.enabled))
     } else if (evType === 'todo/write' || evType === 'goal/change') {
       lastPlanUpdateStep.set(session, ledger.peek(session.id)?.steps ?? 0)
+    } else if (evType === 'user/message') {
+      const data = event.data as
+        | {
+            source?: { kind?: string }
+            content?: unknown
+            message?: { source?: { kind?: string }; content?: unknown }
+          }
+        | undefined
+      const srcKind = data?.source?.kind ?? data?.message?.source?.kind
+      if (srcKind === 'user' && config.fullPowerMode === 'auto') {
+        const blocks = (data?.content ?? data?.message?.content) as readonly { type?: string; text?: string }[] | string | undefined
+        const userText =
+          typeof blocks === 'string'
+            ? blocks
+            : Array.isArray(blocks)
+              ? blocks.map((b) => (b?.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('\n')
+              : ''
+        const intent = detectFullPowerIntent(userText)
+        if (intent !== undefined) setSharedFullPower(session.id, intent, 'intent')
+      }
     } else if (evType === 'llm/retry') {
       ledger.recordLlmRetry(session.id)
     } else if (evType === 'assistant/message') {
@@ -888,6 +1225,7 @@ export function apply(ctx: Context, config: Config): void {
     if (snap !== undefined) ledgerStore?.enqueue(snap)
     ledger.delete(sessionId)
     inFlightCompactions.delete(sessionId)
+    getFullPowerStore().delete(sessionId)
   }
   ctx.on('agent/disposed', ({ agent }: { agent: Agent }) => {
     cleanupSession(agent.session.id)
@@ -900,9 +1238,9 @@ export function apply(ctx: Context, config: Config): void {
   const buildCommandDefinition = (): CommandDefinition => ({
     name: 'token-guard',
     description:
-      'Inspect session token pressure, generate BI savings reports, or trigger prune/compact (status | report [html|json|csv] | prune | compact | reset)',
+      'Inspect token pressure, toggle Full-Power/Team modes, generate BI reports, or prune/compact (status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset)',
     input: {
-      hint: '[status | report [html|json|csv] | prune | compact | reset]',
+      hint: '[status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset]',
     },
     recordInput: false,
     handler: async (inv: CommandInvocation): Promise<CommandResult> => {
@@ -913,10 +1251,89 @@ export function apply(ctx: Context, config: Config): void {
       const { ceiling } = effectiveBudgets(session, config)
 
       if (sub === 'status') {
-        const measured = getTokenMeter()?.measure(session)?.totalTokens
+        const measured = getTokenMeter(inv.agent)?.measure(session)?.totalTokens
+        const fpActive = isFullPowerActive(session)
+        const teamState = getAgentTeams(inv.agent)?.isEnabled?.(inv.agent)
+        const modeLine = `- Mode           : ${fpActive ? 'FULL-POWER (turbo)' : 'STANDARD GOVERNED'} (policy=${config.fullPowerMode}, team=${teamState === undefined ? 'unavailable' : teamState ? 'enabled' : 'disabled'})`
         return {
           kind: 'success',
-          text: formatStatusReport(stats, ceiling, measured),
+          text: `${formatStatusReport(stats, ceiling, measured)}\n${modeLine}`,
+        }
+      }
+
+      if (sub === 'turbo' || sub === 'full-power' || sub === 'wish') {
+        const modeArg = tokens[1] ?? 'status'
+        if (modeArg === 'on') {
+          setSharedFullPower(session.id, true, 'command')
+          restoreStepDown(session)
+          return {
+            kind: 'success',
+            text: '[dsh-token-governor] Full-Power mode ENABLED for this session (command override): effort step-down & read dedup paused, tool/context ceilings relaxed.',
+          }
+        }
+        if (modeArg === 'off') {
+          setSharedFullPower(session.id, false, 'command')
+          return {
+            kind: 'success',
+            text: '[dsh-token-governor] Full-Power mode DISABLED for this session (command override).',
+          }
+        }
+        if (modeArg === 'auto') {
+          getFullPowerStore().delete(session.id)
+          return {
+            kind: 'success',
+            text: `[dsh-token-governor] Full-Power override cleared (policy=${config.fullPowerMode}).`,
+          }
+        }
+        if (modeArg === 'status') {
+          const entry = getFullPowerStore().get(session.id)
+          const active = isFullPowerActive(session)
+          return {
+            kind: 'success',
+            text: `[dsh-token-governor] Full-Power: ${active ? 'ON' : 'OFF'} (policy=${config.fullPowerMode}, source=${entry?.source ?? 'default'}). Usage: /token-guard turbo [on | off | auto | status]`,
+          }
+        }
+        return {
+          kind: 'error',
+          text: '[dsh-token-governor] Unknown turbo argument. Usage: /token-guard turbo [on | off | auto | status]',
+        }
+      }
+
+      if (sub === 'team') {
+        const teamArg = tokens[1] ?? 'status'
+        const agentTeams = getAgentTeams(inv.agent)
+        if (agentTeams === undefined || typeof agentTeams.isEnabled !== 'function') {
+          return {
+            kind: 'error',
+            text: '[dsh-token-governor] agentTeams service is not mounted in this profile.',
+          }
+        }
+        if (teamArg === 'status') {
+          return {
+            kind: 'success',
+            text: `[dsh-token-governor] Agent Team Mode: ${agentTeams.isEnabled(inv.agent) ? 'ENABLED' : 'DISABLED'}.`,
+          }
+        }
+        if (teamArg === 'on' || teamArg === 'off') {
+          if (typeof agentTeams.setEnabled !== 'function') {
+            return {
+              kind: 'error',
+              text: '[dsh-token-governor] agentTeams.setEnabled is unavailable in this scope.',
+            }
+          }
+          const enable = teamArg === 'on'
+          await agentTeams.setEnabled(inv.agent, enable, inv.signal)
+          teamModeEnabled.set(session, enable)
+          return {
+            kind: 'success',
+            text: enable
+              ? '[dsh-token-governor] Agent Team Mode ENABLED (warning: parallel multi-agent execution increases token usage by ~3x-5x).'
+              : '[dsh-token-governor] Agent Team Mode DISABLED.',
+          }
+        }
+        return {
+          kind: 'error',
+          text: '[dsh-token-governor] Unknown team argument. Usage: /token-guard team [on | off | status]',
         }
       }
 
@@ -974,7 +1391,7 @@ export function apply(ctx: Context, config: Config): void {
 
       if (sub === 'reset') {
         const fresh = ledger.reset(session.id)
-        const measured = getTokenMeter()?.measure(session)?.totalTokens
+        const measured = getTokenMeter(inv.agent)?.measure(session)?.totalTokens
         return {
           kind: 'success',
           text: `[dsh-token-governor] Telemetry counters reset.\n${formatStatusReport(fresh, ceiling, measured)}`,
@@ -988,7 +1405,7 @@ export function apply(ctx: Context, config: Config): void {
             text: '[dsh-token-governor] Governor is disabled (enabled: false).',
           }
         }
-        if (getPruner() === undefined && typeof (session as { append?: unknown }).append !== 'function') {
+        if (getPruner(inv.agent) === undefined && typeof (session as { append?: unknown }).append !== 'function') {
           return {
             kind: 'error',
             text: '[dsh-token-governor] Neither toolResultPruner nor session.append is available in this profile.',
@@ -1010,7 +1427,7 @@ export function apply(ctx: Context, config: Config): void {
             text: '[dsh-token-governor] Session is currently running a turn or compaction; retry /token-guard compact when idle.',
           }
         }
-        const compaction = getCompaction()
+        const compaction = getCompaction(inv.agent)
         if (compaction?.compactNow === undefined) {
           return {
             kind: 'error',
@@ -1041,7 +1458,7 @@ export function apply(ctx: Context, config: Config): void {
 
       return {
         kind: 'error',
-        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | report [html|json|csv] | prune | compact | reset]',
+        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset]',
       }
     },
   })

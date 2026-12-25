@@ -5,6 +5,18 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-25
+
+### Added
+- **Full-Power Mode ("满血模式") Dual-Channel Controller**: Added `fullPowerMode` (`auto` | `on` | `off`, default `auto`), `/token-guard turbo [on | off | auto | status]`, shared session state on `Symbol.for('dsh.harness.fullPowerSessions')` across `dsh-token-governor`, `dsh-anchored-preset`, and `dsh-token-stride`, and automatic child subagent inheritance via `session.header.parentSession`. When active, disables root reasoning step-down, skips `read` deduplication, relaxes tool result caps to `>=80,000` chars (`4x`), and raises proactive compaction thresholds (`220K` ceiling / `80K` retain).
+- **Agent Team Mode Auto-Detection & Native Permission Card**: Added `autoPromptTeamMode` (`true` by default) and `/token-guard team [on | off | status]`. On complex multi-module Step-1 prompts when `agentTeams.isEnabled(agent) === false`, opens a native DSH `userQuestions.ask` confirmation card warning about `3x–5x` Token consumption before calling `agentTeams.setEnabled(agent, true)` (silently skips when non-interactive or declined).
+- **Defensive `tools/pre-execute` Subagent Override Guard**: Validates `subagent` / `subagent_fork` arguments cleanly against frozen DSH 0.3 inputs and blocks malformed `reasoning_effort` / `model` calls without `provider + model` early with actionable recovery guidance instead of letting loops fail repeatedly.
+
+### Fixed
+- **Scoped Isolated Compaction & Pruner Resolution**: Resolved `compaction`, `toolResultPruner`, `tokenMeter`, `spillStore`, `llm`, `agentTeams`, and `userQuestions` via `(agent.ctx?.get ?? ctx.get)` so preset `cordis:group` isolation never masks compaction/pruning services in live DSH sessions.
+- **Subagent `@undefined` Effort Capping & Sync `pre-step` Fallback**: Extended `resolveCappedEffort(..., capUndefined)` + synchronous Step-1 `agent/pre-step` enforcement so subagents spawned on providers without `defaultEffort` (`undefined`) or racing `agent/created` are deterministically capped (`medium`, or `high` under Full-Power).
+- **DSH v4 `user/message` Source Parsing**: Checked `event.data.source ?? event.data.message?.source` before classifying Full-Power intent in `session/event`.
+
 ## [1.8.2] - 2026-12-24
 
 ### Fixed

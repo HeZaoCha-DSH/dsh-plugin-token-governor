@@ -11,9 +11,16 @@ import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope'
 import { checkSessionLog, SessionId, type Session, type SessionEvent, type SessionHeader, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { ArraySessionData, SessionDataService, type SessionData, type SessionDataCreateOptions } from '@deepseek-ai/dsh-session-data'
 import SessionStore from '@deepseek-ai/dsh-session-store'
-import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import type { PostToolDecision, PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import * as governorPlugin from '../../src/index.js'
-import { resolveCappedEffort } from '../../src/plugin.js'
+import {
+  detectFullPowerIntent,
+  getFullPowerStore,
+  resolveCappedEffort,
+  setSharedFullPower,
+  shouldSuggestTeamMode,
+  validateSubagentToolArgs,
+} from '../../src/plugin.js'
 
 let prevDshHome: string | undefined
 let isolatedDshHome: string
@@ -1312,5 +1319,249 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     }
 
     await fork.dispose()
+  })
+
+  it('covers Full-Power intent detection, subagent argument guards, undefined effort capping, isolated agent.ctx resolution, Team-Mode permission prompts, and /token-guard turbo|team', async () => {
+    // 1. Unit checks for exported helpers
+    expect(detectFullPowerIntent('')).toBeUndefined()
+    expect(detectFullPowerIntent('不要满血模式，省点用')).toBeUndefined()
+    expect(detectFullPowerIntent('请退出满血模式')).toBe(false)
+    expect(detectFullPowerIntent('开启满血模式，不计token消耗')).toBe(true)
+    expect(detectFullPowerIntent('普通代码审查问题')).toBeUndefined()
+
+    expect(shouldSuggestTeamMode([])).toBe(false)
+    expect(shouldSuggestTeamMode([userMsg('不要团队模式，单代理并行处理')])).toBe(false)
+    expect(shouldSuggestTeamMode([userMsg('简单看下 README')])).toBe(false)
+    expect(shouldSuggestTeamMode([userMsg('请并行重构这四个插件并逐一运行完整单测、安全检查与对比验收分析报告')])).toBe(true)
+
+    expect(validateSubagentToolArgs({ name: 'read', arguments: { reasoning_effort: 'high' } })).toBeUndefined()
+    expect(validateSubagentToolArgs({ name: 'subagent', arguments: null })).toBeUndefined()
+    expect(validateSubagentToolArgs({ name: 'subagent', arguments: { reasoning_effort: 'high' } })).toContain('requires both explicit')
+    expect(validateSubagentToolArgs({ name: 'subagent_fork', arguments: { model: 'deepseek-reasoner' } })).toContain('explicit `provider`')
+    expect(
+      validateSubagentToolArgs({
+        name: 'subagent',
+        arguments: { provider: 'shugu-cloud', model: 'deepseek-v4', reasoning_effort: 'high' },
+      }),
+    ).toBeUndefined()
+
+    expect(resolveCappedEffort(undefined, 'medium', undefined, true)).toBe('medium')
+    expect(resolveCappedEffort(undefined, 'medium', [{ id: 'low' as ReasoningEffortId }, { id: 'medium' as ReasoningEffortId }], true)).toBeUndefined()
+    expect(
+      resolveCappedEffort(
+        undefined,
+        'medium',
+        [{ id: 'low' as ReasoningEffortId }, { id: 'medium' as ReasoningEffortId }, { id: 'max' as ReasoningEffortId }],
+        true,
+      ),
+    ).toBe('medium')
+
+    const fpStore = getFullPowerStore()
+    fpStore.clear()
+    for (let i = 0; i < 260; i += 1) {
+      setSharedFullPower(`evict-${i}`, true, 'intent')
+    }
+    expect(fpStore.size).toBe(256)
+    setSharedFullPower('cmd-win', true, 'command')
+    setSharedFullPower('cmd-win', false, 'intent')
+    expect(fpStore.get('cmd-win')?.enabled).toBe(true)
+    fpStore.clear()
+
+    // 2. Scoped isolated agent.ctx compaction & subagent @undefined sync capping + tools/pre-execute guard
+    const signal = new AbortController().signal
+    const { ctx, registeredCommands } = createMockHost({})
+    const fork = ctx.plugin(governorPlugin, {
+      ledgerPath: 'off',
+      maxToolResultChars: 5_000,
+      toolResultHeadChars: 2_000,
+      toolResultTailChars: 1_000,
+      maxReadToolResultChars: 6_000,
+      stepDownAfterSteps: 2,
+      stepDownReasoningEffort: 'high',
+      subagentReasoningEffort: 'medium',
+      fullPowerMode: 'auto',
+      autoPromptTeamMode: true,
+    })
+    await Promise.resolve()
+
+    const preDeny = await ctx.waterfall(
+      'tools/pre-execute',
+      { name: 'subagent', callId: 'pre-bad', arguments: { reasoning_effort: 'high' }, signal } as unknown as ToolExecution,
+      async (): Promise<PreToolDecision> => ({ kind: 'allow' }),
+    )
+    expect(preDeny.kind).toBe('deny')
+    const preAllow = await ctx.waterfall(
+      'tools/pre-execute',
+      { name: 'subagent', callId: 'pre-ok', arguments: { prompt: 'do sub task' }, signal } as unknown as ToolExecution,
+      async (): Promise<PreToolDecision> => ({ kind: 'allow' }),
+    )
+    expect(preAllow.kind).toBe('allow')
+
+    const pruneSession = vi.fn().mockReturnValue({ charsRemoved: 1200 })
+    const compactRegion = vi.fn().mockResolvedValue({ shadowedTokenCount: 20_000 })
+    const subAgent = makeAgent(
+      'sub-undef-1',
+      { origin: 'subagent', delegationDepth: 1 },
+      { provider: 'shugu-cloud', model: 'deepseek-v4', reasoningEffort: undefined },
+    )
+    ;(subAgent as unknown as { ctx: { get: (k: string) => unknown } }).ctx = {
+      get(k: string) {
+        if (k === 'llm') {
+          return {
+            resolveModelInfo: vi.fn().mockResolvedValue({
+              reasoning: {
+                defaultEffort: undefined,
+                efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'max' }],
+              },
+            }),
+          }
+        }
+        if (k === 'tokenMeter') {
+          return {
+            measure: () => ({
+              totalTokens: 150_000,
+              nodes: [
+                { seq: 0 as SessionSeq, tokens: 10_000 },
+                { seq: 1 as SessionSeq, tokens: 60_000 },
+                { seq: 2 as SessionSeq, tokens: 60_000 },
+                { seq: 3 as SessionSeq, tokens: 20_000 },
+              ],
+            }),
+          }
+        }
+        if (k === 'toolResultPruner') return { pruneSession }
+        if (k === 'compaction') return { compactRegion, compactIfNeeded: vi.fn() }
+        return undefined
+      },
+    }
+
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: subAgent, messages: [userMsg('sub work')], turn: 1, step: 1, signal, modelSelection: subAgent.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('sub work')] }),
+    )
+    expect(subAgent.getSelectedModel().reasoningEffort).toBe('medium')
+    expect(pruneSession).toHaveBeenCalled()
+    expect(compactRegion).toHaveBeenCalled()
+
+    // 3. Native userQuestions.ask permission prompt for Team Mode (approve, decline, and NO_PROVIDER error)
+    const setEnabledMock = vi.fn().mockResolvedValue(undefined)
+    const askMock = vi
+      .fn()
+      .mockResolvedValueOnce({ answers: [{ id: 'enable_team_mode', selected: ['开启团队模式（知悉高 Token 消耗）'] }] })
+      .mockResolvedValueOnce({ answers: [{ id: 'enable_team_mode', selected: ['保持单主代理 + 按需委派（推荐省 Token）'] }] })
+      .mockRejectedValueOnce(new Error('NO_PROVIDER'))
+
+    const mountTeamServices = (a: Agent, enabled = false) => {
+      ;(a as unknown as { ctx: { get: (k: string) => unknown } }).ctx = {
+        get(k: string) {
+          if (k === 'agentTeams') return { isEnabled: () => enabled, setEnabled: setEnabledMock }
+          if (k === 'userQuestions') return { ask: askMock }
+          return undefined
+        },
+      }
+    }
+
+    const complexPrompt = userMsg('请使用多模块并行重构这 4 个插件并同步跑单测和实机对比分析')
+    const teamAskApprove = makeAgent('team-ask-approve')
+    mountTeamServices(teamAskApprove, false)
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: teamAskApprove, messages: [complexPrompt], turn: 1, step: 1, signal, modelSelection: teamAskApprove.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [complexPrompt] }),
+    )
+    expect(setEnabledMock).toHaveBeenCalledTimes(1)
+
+    const teamAskDecline = makeAgent('team-ask-decline')
+    mountTeamServices(teamAskDecline, false)
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: teamAskDecline, messages: [complexPrompt], turn: 1, step: 1, signal, modelSelection: teamAskDecline.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [complexPrompt] }),
+    )
+    expect(setEnabledMock).toHaveBeenCalledTimes(1)
+
+    const teamAskErr = makeAgent('team-ask-err')
+    mountTeamServices(teamAskErr, false)
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: teamAskErr, messages: [complexPrompt], turn: 1, step: 1, signal, modelSelection: teamAskErr.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [complexPrompt] }),
+    )
+    expect(askMock).toHaveBeenCalledTimes(3)
+
+    // 4. Full-Power dual channel (v4 user/message intent, step-down skip + restore, read-dedup skip, child high effort, /token-guard turbo & team)
+    const rootFp = makeAgent('root-fp-1', {}, { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' as ReasoningEffortId })
+    mountTeamServices(rootFp, true)
+    // First trigger normal step-down at step 2
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: rootFp, messages: [userMsg('先看看这个文件')], turn: 1, step: 2, signal, modelSelection: rootFp.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('先看看这个文件')] }),
+    )
+    expect(rootFp.getSelectedModel().reasoningEffort).toBe('high')
+
+    // Now v4 user/message flips session to Full-Power -> pre-step restores max effort immediately!
+    ;(ctx.emit as (...args: unknown[]) => void)('session/event', rootFp.session, {
+      seq: 20 as SessionSeq,
+      time: Date.now(),
+      type: 'user/message',
+      data: { message: { source: { kind: 'user' }, content: [{ type: 'text', text: '开启满血模式，不计token消耗' }] } },
+    } as unknown as SessionEvent)
+    expect(fpStore.get('root-fp-1')?.enabled).toBe(true)
+
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: rootFp, messages: [userMsg('go')], turn: 1, step: 3, signal, modelSelection: rootFp.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('go')] }),
+    )
+    expect(rootFp.getSelectedModel().reasoningEffort).toBe('max')
+
+    // 25KB read passes without truncation or duplicate collapse in Full-Power mode
+    const text25k = 'A'.repeat(25_000)
+    const read1 = await ctx.waterfall(
+      'tools/post-execute',
+      { name: 'read', callId: 'fp-r1', agent: rootFp, arguments: { path: 'big.ts' }, signal } as unknown as ToolExecution,
+      { content: [{ type: 'text', text: text25k }] } as ToolExecutionResult,
+      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+    )
+    expect(read1.kind).toBe('accept')
+    if (read1.kind === 'accept') expect(read1.content).toBeUndefined()
+
+    // Child subagent inherits Full-Power -> capped to 'high' instead of 'medium'
+    const childFp = makeAgent(
+      'child-fp-1',
+      { origin: 'subagent', delegationDepth: 1, parentSession: 'root-fp-1' },
+      { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'max' as ReasoningEffortId },
+    )
+    await (ctx.emit as (...args: unknown[]) => Promise<void>)('agent/created', { agent: childFp, signal })
+    expect(childFp.getSelectedModel().reasoningEffort).toBe('high')
+
+    // Slash commands: /token-guard status, turbo [on|off|auto|status|bad], team [status|on|off|bad|unavailable]
+    const cmd = registeredCommands.get('token-guard')!
+    const runCmd = (rawInput: string, agent: Agent = rootFp) =>
+      cmd.handler({ commandId: `c-${rawInput}` as CommandInvocation['commandId'], agent, rawInput, attachments: [], signal })
+
+    expect((await runCmd('status')).text).toContain('FULL-POWER')
+    expect((await runCmd('turbo status')).text).toContain('ON')
+    expect((await runCmd('turbo off')).text).toContain('DISABLED')
+    expect((await runCmd('turbo auto')).text).toContain('cleared')
+    expect((await runCmd('turbo on')).text).toContain('ENABLED')
+    expect((await runCmd('turbo invalid')).kind).toBe('error')
+    expect((await runCmd('team status')).text).toContain('ENABLED')
+    expect((await runCmd('team off')).text).toContain('DISABLED')
+    expect((await runCmd('team on')).text).toContain('ENABLED')
+    expect((await runCmd('team bad')).kind).toBe('error')
+    expect((await runCmd('team status', subAgent)).kind).toBe('error')
+
+    ;(ctx.emit as (...args: unknown[]) => void)('session/event', rootFp.session, {
+      seq: 21 as SessionSeq,
+      time: Date.now(),
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: '退出满血模式，切回标准' },
+    } as unknown as SessionEvent)
+
+    await fork.dispose()
+    fpStore.clear()
   })
 })

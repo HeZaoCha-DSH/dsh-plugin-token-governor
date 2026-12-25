@@ -179,7 +179,13 @@ main:
               echo "GITHUB_TOKEN not set in secrets/npm.yml — skipping automatic GitHub mirror sync."
               exit 0
             fi
-            GH_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
-            git push "$GH_URL" "HEAD:refs/heads/main" "refs/tags/${CNB_BRANCH}" --force-with-lease || git push "$GH_URL" "refs/tags/${CNB_BRANCH}"
+            TMP_GIT_CFG="$(mktemp)"
+            trap 'rm -f "$TMP_GIT_CFG"' EXIT
+            chmod 600 "$TMP_GIT_CFG"
+            AUTH_B64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')"
+            printf '[http "https://github.com/"]\n\textraHeader = Authorization: Basic %s\n' "$AUTH_B64" > "$TMP_GIT_CFG"
+            GH_URL="https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
+            GIT_CONFIG_GLOBAL="$TMP_GIT_CFG" GIT_TERMINAL_PROMPT=0 git push "$GH_URL" "HEAD:refs/heads/main" --force-with-lease || GIT_CONFIG_GLOBAL="$TMP_GIT_CFG" GIT_TERMINAL_PROMPT=0 git push "$GH_URL" "HEAD:refs/heads/main"
+            GIT_CONFIG_GLOBAL="$TMP_GIT_CFG" GIT_TERMINAL_PROMPT=0 git push "$GH_URL" "refs/tags/${CNB_BRANCH}"
             echo "Synced ${CNB_BRANCH} to https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor"
   api_trigger_publish: *release-pipelines
