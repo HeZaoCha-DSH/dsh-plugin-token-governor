@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,15 +12,37 @@ import { checkSessionLog, SessionId, type Session, type SessionEvent, type Sessi
 import { ArraySessionData, SessionDataService, type SessionData, type SessionDataCreateOptions } from '@deepseek-ai/dsh-session-data'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import type { PostToolDecision, PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { buildBiReport } from '../../src/bi.js'
 import * as governorPlugin from '../../src/index.js'
 import {
   detectFullPowerIntent,
   getFullPowerStore,
   resolveCappedEffort,
+  resolveRequestId,
   setSharedFullPower,
   shouldSuggestTeamMode,
   validateSubagentToolArgs,
 } from '../../src/plugin.js'
+
+// Wrap the real BI builder so individual HTTP tests can inject one report failure without changing normal behavior.
+vi.mock('../../src/bi.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/bi.js')>()
+  return { ...actual, buildBiReport: vi.fn(actual.buildBiReport) }
+})
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+
+interface RuntimeDiagnosticsView {
+  services: { tokenMeter: boolean; compaction: boolean; toolResultPruner: boolean; spillStore: boolean }
+  storage: {
+    mode: 'persistent' | 'disabled'
+    healthy: boolean
+    pendingSessions: number
+    writeErrors: number
+    lastErrorCode: string | null
+    lastErrorAt: number | null
+  }
+}
 
 let prevDshHome: string | undefined
 let isolatedDshHome: string
@@ -69,6 +91,38 @@ function createMockHost(services: Record<string, unknown> = {}, registerCommands
   })
 
   return { ctx, registeredCommands, warnings, allServices, defaultCommands }
+}
+
+function createFetchHost(services: Record<string, unknown> = {}) {
+  const host = createMockHost(services)
+  const routes = new Map<string, (req: Request) => Response | Promise<Response>>()
+  host.ctx.provide('connection')
+  ;(host.ctx as unknown as { connection: unknown }).connection = {
+    fetch: {
+      register(r: { path: string; fetch: (req: Request) => Response | Promise<Response> }) {
+        routes.set(r.path, r.fetch)
+        return () => routes.delete(r.path)
+      },
+    },
+  }
+  return { ...host, routes }
+}
+
+function createWebHost(services: Record<string, unknown> = {}) {
+  const host = createMockHost(services)
+  const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => Promise<void> | void>()
+  host.ctx.provide('webServer')
+  ;(host.ctx as unknown as { webServer: unknown }).webServer = {
+    register(route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void }) {
+      routes.set(route.path, route.handler)
+      return () => routes.delete(route.path)
+    },
+  }
+  if (services.connection !== undefined) {
+    host.ctx.provide('connection')
+    ;(host.ctx as unknown as { connection: unknown }).connection = services.connection
+  }
+  return { ...host, routes }
 }
 
 function userMsg(text = 'go'): UserMessage {
@@ -799,7 +853,7 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     const mockConn = {
       requestRejection: () => rejectAuth,
     }
-    const { ctx, registeredCommands } = createMockHost({
+    const { ctx, registeredCommands, warnings } = createMockHost({
       connection: mockConn,
     })
     ctx.provide('webServer')
@@ -867,7 +921,13 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
     expect(htmlRes.body).toContain('<!DOCTYPE html>')
 
     expect(jsonRes.statusCode).toBe(200)
-    expect(JSON.parse(jsonRes.body).overall.sessions).toBeGreaterThanOrEqual(1)
+    const jsonPayload = JSON.parse(jsonRes.body) as {
+      overall: { sessions: number }
+      runtimeDiagnostics: RuntimeDiagnosticsView
+    }
+    expect(jsonPayload.overall.sessions).toBeGreaterThanOrEqual(1)
+    expect(jsonPayload.runtimeDiagnostics.storage.mode).toBe('persistent')
+    expect(jsonPayload.runtimeDiagnostics.storage.healthy).toBe(true)
 
     const csvRes = await callRoute('/token-governor/api/export.csv')
     expect(csvRes.statusCode).toBe(200)
@@ -899,16 +959,28 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
     // Restore auth and verify wrapHandler returns 500 cleanly if response header/rendering throws
     mockConn.requestRejection = () => undefined
+    const throwingEnd = vi.fn()
     const throwingRes = {
       statusCode: 0,
       headersSent: false,
       setHeader() {
         throw new Error('socket reset')
       },
-      end: vi.fn(),
+      end: throwingEnd,
     } as unknown as ServerResponse
-    await webRoutes.get('/token-governor')!({ method: 'GET', url: '/token-governor', headers: {} } as unknown as IncomingMessage, throwingRes)
+    await webRoutes.get('/token-governor')!({
+      method: 'GET',
+      url: '/token-governor',
+      headers: { 'x-request-id': 'trace-broken-socket' },
+    } as unknown as IncomingMessage, throwingRes)
     expect(throwingRes.statusCode).toBe(500)
+    expect(throwingEnd).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(throwingEnd.mock.calls[0]?.[0] as string)).toEqual({
+      error: 'Internal Server Error',
+      code: 'report_failed',
+      requestId: 'trace-broken-socket',
+    })
+    expect(warnings.some((w) => w.includes('trace-broken-socket') && w.includes('/token-governor') && w.includes('socket reset'))).toBe(true)
 
     await fork.dispose()
     expect(webRoutes.size).toBe(0)
@@ -1563,5 +1635,375 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
     await fork.dispose()
     fpStore.clear()
+  })
+
+  it('reports isolated agent.ctx services from real probes, keeps observed true sticky, and refreshes on /token-guard', async () => {
+    const { ctx, routes, registeredCommands } = createFetchHost({})
+    const fork = ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await fork.inertia
+    const handler = routes.get('/api/dsh-token-governor')!
+    const readDiagnostics = async (): Promise<RuntimeDiagnosticsView> => {
+      const res = await handler(new Request('http://localhost/api/dsh-token-governor'))
+      expect(res.status).toBe(200)
+      return ((await res.json()) as { runtimeDiagnostics: RuntimeDiagnosticsView }).runtimeDiagnostics
+    }
+    const signal = new AbortController().signal
+
+    // Never observed and root ctx has no services -> all false.
+    expect((await readDiagnostics()).services).toEqual({
+      tokenMeter: false,
+      compaction: false,
+      toolResultPruner: false,
+      spillStore: false,
+    })
+
+    // Root ctx lacks compaction/toolResultPruner; the isolated agent.ctx provides them.
+    const scoped = makeAgent('sess-scoped-services')
+    ;(scoped as unknown as { ctx: { get: (k: string) => unknown } }).ctx = {
+      get(k: string) {
+        if (k === 'compaction') return { compactNow: vi.fn() }
+        if (k === 'toolResultPruner') return { pruneSession: vi.fn() }
+        return undefined
+      },
+    }
+    await ctx.serial('agent/created', { agent: scoped, source: 'startup', signal })
+    const scopedServices = (await readDiagnostics()).services
+    expect(scopedServices.compaction).toBe(true)
+    expect(scopedServices.toolResultPruner).toBe(true)
+    expect(scopedServices.tokenMeter).toBe(false)
+    expect(scopedServices.spillStore).toBe(false)
+
+    // A later agent without those scoped services must not turn previously observed true values back to false.
+    const bare = makeAgent('sess-bare-after-scoped')
+    await ctx.waterfall(
+      'agent/pre-step',
+      { agent: bare, messages: [userMsg('hello')], turn: 1, step: 1, signal, modelSelection: bare.getSelectedModel() },
+      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('hello')] }),
+    )
+    const stickyServices = (await readDiagnostics()).services
+    expect(stickyServices.compaction).toBe(true)
+    expect(stickyServices.toolResultPruner).toBe(true)
+
+    // /token-guard also refreshes the scoped observation set (tokenMeter + spillStore only on this agent).
+    const commandAgent = makeAgent('sess-scoped-command')
+    ;(commandAgent as unknown as { ctx: { get: (k: string) => unknown } }).ctx = {
+      get(k: string) {
+        if (k === 'tokenMeter') return { measure: () => undefined }
+        if (k === 'spillStore') return { saveText: vi.fn() }
+        return undefined
+      },
+    }
+    const cmd = registeredCommands.get('token-guard')!
+    const status = await cmd.handler({
+      commandId: 'scoped-status' as CommandInvocation['commandId'],
+      agent: commandAgent,
+      rawInput: 'status',
+      attachments: [],
+      signal,
+    })
+    expect(status.kind).toBe('success')
+    expect((await readDiagnostics()).services).toEqual({
+      tokenMeter: true,
+      compaction: true,
+      toolResultPruner: true,
+      spillStore: true,
+    })
+    await fork.dispose()
+  })
+
+  it('uses root context services before any agent is observed and reports false when none exist', async () => {
+    const { ctx, routes } = createFetchHost({
+      tokenMeter: { measure: vi.fn() },
+      compaction: { compactNow: vi.fn() },
+      toolResultPruner: { pruneSession: vi.fn() },
+      spillStore: { saveText: vi.fn() },
+    })
+    const fork = ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await fork.inertia
+    const res = await routes.get('/api/dsh-token-governor')!(new Request('http://localhost/api/dsh-token-governor'))
+    expect(res.status).toBe(200)
+    const diagnostics = ((await res.json()) as { runtimeDiagnostics: RuntimeDiagnosticsView }).runtimeDiagnostics
+    expect(diagnostics.services).toEqual({ tokenMeter: true, compaction: true, toolResultPruner: true, spillStore: true })
+    await fork.dispose()
+  })
+
+  it('exposes real persistent ledger write health, disabled storage defaults, and cleans up its temp directory', async () => {
+    const ledgerDirName = 'ledger-eisdir-target'
+    const ledgerDir = join(isolatedDshHome, ledgerDirName)
+    mkdirSync(ledgerDir, { recursive: true })
+    const { ctx, routes, warnings } = createFetchHost({})
+    const fork = ctx.plugin(governorPlugin, { ledgerPath: ledgerDirName })
+    try {
+      await fork.inertia
+      const handler = routes.get('/api/dsh-token-governor')!
+      const agent = makeAgent('sess-ledger-eisdir')
+      ctx.emit('session/event', agent.session, {
+        seq: 1 as SessionSeq,
+        time: Date.now(),
+        type: 'assistant/message',
+        data: { turn: 1, usage: { inputTokens: 2000, outputTokens: 500, totalTokens: 2500 } },
+      } as unknown as SessionEvent)
+      ctx.emit('session/event', agent.session, {
+        seq: 2 as SessionSeq,
+        time: Date.now(),
+        type: 'turn/end',
+        data: { turn: 1 },
+      } as unknown as SessionEvent)
+      const res = await handler(new Request('http://localhost/api/dsh-token-governor'))
+      expect(res.status).toBe(200)
+      const diagnostics = ((await res.json()) as { runtimeDiagnostics: RuntimeDiagnosticsView }).runtimeDiagnostics
+      expect(diagnostics.storage.mode).toBe('persistent')
+      expect(diagnostics.storage.healthy).toBe(false)
+      expect(diagnostics.storage.writeErrors).toBeGreaterThanOrEqual(1)
+      expect(diagnostics.storage.lastErrorCode).toBe('EISDIR')
+      expect(typeof diagnostics.storage.lastErrorAt).toBe('number')
+      expect(warnings.some((w) => w.includes('failed to persist ledger snapshot'))).toBe(true)
+    } finally {
+      await fork.dispose()
+      rmSync(ledgerDir, { recursive: true, force: true })
+    }
+
+    const offHost = createFetchHost({})
+    const offFork = offHost.ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    try {
+      await offFork.inertia
+      const offRes = await offHost.routes.get('/api/dsh-token-governor')!(new Request('http://localhost/api/dsh-token-governor'))
+      expect(offRes.status).toBe(200)
+      const diagnostics = ((await offRes.json()) as { runtimeDiagnostics: RuntimeDiagnosticsView }).runtimeDiagnostics
+      expect(diagnostics.storage).toEqual({
+        mode: 'disabled',
+        healthy: true,
+        pendingSessions: 0,
+        writeErrors: 0,
+        lastErrorCode: null,
+        lastErrorAt: null,
+      })
+    } finally {
+      await offFork.dispose()
+    }
+  })
+
+  it('validates x-request-id, echoes valid ids, and replaces malicious ids with UUIDs on web and fetch routes', async () => {
+    const UUID_INPUTS: unknown[] = [
+      undefined,
+      null,
+      '',
+      'A'.repeat(65),
+      'has space',
+      'trace\r\nInjected: yes',
+      'bad/slash',
+      ['trace-abc'],
+      123,
+      {},
+      '中文',
+    ]
+    expect(resolveRequestId('trace-abc_123.ok')).toBe('trace-abc_123.ok')
+    expect(resolveRequestId('A'.repeat(64))).toBe('A'.repeat(64))
+    for (const raw of UUID_INPUTS) {
+      const resolved = resolveRequestId(raw)
+      expect(resolved).toMatch(UUID_RE)
+      expect(resolved).not.toBe(raw)
+    }
+
+    const web = createWebHost({ connection: { requestRejection: () => undefined } })
+    const webFork = web.ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await webFork.inertia
+    const callRoute = async (path: string, method: string, requestId?: string) => {
+      const headers: Record<string, string> = {}
+      let body = ''
+      const res = {
+        statusCode: 0,
+        setHeader: (k: string, v: string) => {
+          headers[k.toLowerCase()] = v
+        },
+        end: (chunk?: string) => {
+          if (chunk !== undefined) body += chunk
+        },
+      } as unknown as ServerResponse
+      const requestHeaders = requestId === undefined ? {} : { 'x-request-id': requestId }
+      await web.routes.get(path)!({ method, url: path, headers: requestHeaders } as unknown as IncomingMessage, res)
+      return { statusCode: res.statusCode, headers, body }
+    }
+    const validId = 'trace-abc_123.ok'
+    const summaryWithId = await callRoute('/token-governor/api/summary', 'GET', validId)
+    expect(summaryWithId.statusCode).toBe(200)
+    expect(summaryWithId.headers['x-request-id']).toBe(validId)
+    expect(summaryWithId.headers['cache-control']).toBe('no-store')
+    expect(summaryWithId.headers['x-content-type-options']).toBe('nosniff')
+    expect(JSON.parse(summaryWithId.body).runtimeDiagnostics.storage.mode).toBe('disabled')
+    const htmlWithId = await callRoute('/token-governor', 'GET', validId)
+    expect(htmlWithId.headers['x-request-id']).toBe(validId)
+    expect(htmlWithId.headers['content-security-policy']).toContain("script-src 'nonce-")
+    const csvWithId = await callRoute('/token-governor/api/export.csv', 'GET', validId)
+    expect(csvWithId.headers['x-request-id']).toBe(validId)
+    expect(csvWithId.headers['content-disposition']).toContain('dsh-token-governor-bi.csv')
+    const headWithId = await callRoute('/token-governor/api/summary', 'HEAD', 'trace-head')
+    expect(headWithId.statusCode).toBe(200)
+    expect(headWithId.body).toBe('')
+    expect(headWithId.headers['x-request-id']).toBe('trace-head')
+    const postWithId = await callRoute('/token-governor', 'POST', 'trace-post')
+    expect(postWithId.statusCode).toBe(405)
+    expect(postWithId.headers['x-request-id']).toBe('trace-post')
+    for (const evil of ['trace\r\nInjected: yes', 'x'.repeat(65), 'has space', 'bad/slash', '']) {
+      const res = await callRoute('/token-governor/api/summary', 'GET', evil)
+      expect(res.statusCode).toBe(200)
+      expect(res.headers['x-request-id']).not.toBe(evil)
+      expect(res.headers['x-request-id']).toMatch(UUID_RE)
+    }
+    await webFork.dispose()
+
+    const fetchHost = createFetchHost({})
+    const fetchFork = fetchHost.ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await fetchFork.inertia
+    const handler = fetchHost.routes.get('/api/dsh-token-governor')!
+    const fetchJson = await handler(new Request('http://localhost/api/dsh-token-governor', { headers: { 'x-request-id': validId } }))
+    expect(fetchJson.status).toBe(200)
+    expect(fetchJson.headers.get('x-request-id')).toBe(validId)
+    expect(((await fetchJson.json()) as { runtimeDiagnostics: RuntimeDiagnosticsView }).runtimeDiagnostics.storage.mode).toBe('disabled')
+    const fetchHead = await handler(
+      new Request('http://localhost/api/dsh-token-governor', { method: 'HEAD', headers: { 'x-request-id': 'trace-fetch-head' } }),
+    )
+    expect(fetchHead.status).toBe(200)
+    expect(fetchHead.headers.get('x-request-id')).toBe('trace-fetch-head')
+    expect(await fetchHead.text()).toBe('')
+    const fetchEvil = await handler(new Request('http://localhost/api/dsh-token-governor', { headers: { 'x-request-id': 'bad value' } }))
+    expect(fetchEvil.status).toBe(200)
+    const fetchEcho = fetchEvil.headers.get('x-request-id')!
+    expect(fetchEcho).not.toBe('bad value')
+    expect(fetchEcho).toMatch(UUID_RE)
+    await fetchFork.dispose()
+  })
+
+  it('returns correlated report_failed JSON 500s from fetch and web routes with requestId in headers, payload, and warnings', async () => {
+    const fetchHost = createFetchHost({})
+    const fetchFork = fetchHost.ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await fetchFork.inertia
+    const handler = fetchHost.routes.get('/api/dsh-token-governor')!
+    vi.mocked(buildBiReport).mockRejectedValueOnce(new Error('fetch boom'))
+    const fetchRes = await handler(new Request('http://localhost/api/dsh-token-governor', { headers: { 'x-request-id': 'trace-500.fetch' } }))
+    expect(fetchRes.status).toBe(500)
+    expect(fetchRes.headers.get('x-request-id')).toBe('trace-500.fetch')
+    expect(fetchRes.headers.get('content-type')).toBe('application/json; charset=utf-8')
+    expect(fetchRes.headers.get('cache-control')).toBe('no-store')
+    expect(fetchRes.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(await fetchRes.json()).toEqual({
+      error: 'Internal Server Error',
+      code: 'report_failed',
+      requestId: 'trace-500.fetch',
+    })
+    expect(
+      fetchHost.warnings.some(
+        (w) => w.includes('trace-500.fetch') && w.includes('/api/dsh-token-governor') && w.includes('fetch boom'),
+      ),
+    ).toBe(true)
+    // A throwing header read before requestId resolution still yields a correlated JSON 500 with a generated UUID.
+    const badHeaderRes = await handler({
+      url: 'http://localhost/api/dsh-token-governor',
+      method: 'GET',
+      headers: {
+        get() {
+          throw new Error('header read boom')
+        },
+      },
+    } as unknown as Request)
+    expect(badHeaderRes.status).toBe(500)
+    const badHeaderId = badHeaderRes.headers.get('x-request-id')!
+    expect(badHeaderId).toMatch(UUID_RE)
+    expect(await badHeaderRes.json()).toEqual({
+      error: 'Internal Server Error',
+      code: 'report_failed',
+      requestId: badHeaderId,
+    })
+    expect(fetchHost.warnings.some((w) => w.includes(badHeaderId) && w.includes('header read boom'))).toBe(true)
+    await fetchFork.dispose()
+
+    const web = createWebHost({ connection: { requestRejection: () => undefined } })
+    const webFork = web.ctx.plugin(governorPlugin, { ledgerPath: 'off' })
+    await webFork.inertia
+    const callSummary = async (requestId: string) => {
+      const headers: Record<string, string> = {}
+      let body = ''
+      const res = {
+        statusCode: 0,
+        setHeader: (k: string, v: string) => {
+          headers[k.toLowerCase()] = v
+        },
+        end: (chunk?: string) => {
+          if (chunk !== undefined) body += chunk
+        },
+      } as unknown as ServerResponse
+      await web.routes.get('/token-governor/api/summary')!({
+        method: 'GET',
+        url: '/token-governor/api/summary',
+        headers: { 'x-request-id': requestId },
+      } as unknown as IncomingMessage, res)
+      return { statusCode: res.statusCode, headers, body }
+    }
+    vi.mocked(buildBiReport).mockRejectedValueOnce(new Error('web boom'))
+    const webRes = await callSummary('trace-500.web')
+    expect(webRes.statusCode).toBe(500)
+    expect(webRes.headers['x-request-id']).toBe('trace-500.web')
+    expect(webRes.headers['content-type']).toBe('application/json; charset=utf-8')
+    expect(webRes.headers['cache-control']).toBe('no-store')
+    expect(webRes.headers['x-content-type-options']).toBe('nosniff')
+    expect(JSON.parse(webRes.body)).toEqual({
+      error: 'Internal Server Error',
+      code: 'report_failed',
+      requestId: 'trace-500.web',
+    })
+    expect(
+      web.warnings.some(
+        (w) => w.includes('trace-500.web') && w.includes('/token-governor/api/summary') && w.includes('web boom'),
+      ),
+    ).toBe(true)
+
+    // Malicious request id is replaced by a UUID consistently in both payload and response header.
+    vi.mocked(buildBiReport).mockRejectedValueOnce(new Error('web evil'))
+    const evilRes = await callSummary('bad value\r\nInjected: yes')
+    expect(evilRes.statusCode).toBe(500)
+    const evilRequestId = evilRes.headers['x-request-id']!
+    expect(evilRequestId).toMatch(UUID_RE)
+    expect(JSON.parse(evilRes.body)).toEqual({
+      error: 'Internal Server Error',
+      code: 'report_failed',
+      requestId: evilRequestId,
+    })
+    // Error-path header/end failures must be tolerated and never rethrown from wrapHandler.
+    vi.mocked(buildBiReport).mockRejectedValueOnce(new Error('end boom'))
+    const brokenEndRes = {
+      statusCode: 0,
+      headersSent: false,
+      setHeader: vi.fn(),
+      end() {
+        throw new Error('end broken')
+      },
+    } as unknown as ServerResponse
+    await expect(
+      web.routes.get('/token-governor/api/summary')!({
+        method: 'GET',
+        url: '/token-governor/api/summary',
+        headers: { 'x-request-id': 'trace-500.end' },
+      } as unknown as IncomingMessage, brokenEndRes),
+    ).resolves.toBeUndefined()
+    expect(brokenEndRes.statusCode).toBe(500)
+    // Once headers are already sent, wrapHandler logs the failure without trying to rewrite the response.
+    vi.mocked(buildBiReport).mockRejectedValueOnce(new Error('headers already sent boom'))
+    const sentRes = {
+      statusCode: 200,
+      headersSent: true,
+      setHeader: vi.fn(),
+      end: vi.fn(),
+    } as unknown as ServerResponse
+    await expect(
+      web.routes.get('/token-governor/api/summary')!({
+        method: 'GET',
+        url: '/token-governor/api/summary',
+        headers: { 'x-request-id': 'trace-500.sent' },
+      } as unknown as IncomingMessage, sentRes),
+    ).resolves.toBeUndefined()
+    expect(sentRes.statusCode).toBe(200)
+    expect(sentRes.end).not.toHaveBeenCalled()
+    expect(web.warnings.some((w) => w.includes('trace-500.sent') && w.includes('headers already sent boom'))).toBe(true)
+    await webFork.dispose()
   })
 })

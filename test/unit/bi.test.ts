@@ -410,7 +410,8 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
       JSON.stringify({
         v: 2,
         entries: {
-          __proto__: { polluted: true },
+          // Computed key keeps `__proto__` as an own JSON entry so the forbidden-key guard is exercised.
+          ['__proto__']: { polluted: true },
           'bad-type': 'not-an-object',
           'bad-id': { sessionId: '', workspace: '', isSubagent: false },
           'bad-num': { sessionId: 'x', workspace: '', isSubagent: false, calls: -5 },
@@ -471,6 +472,13 @@ describe('BI session-log scanner, Before/After analytics, HTML dashboard, and sa
     await writeFile(
       join(projDir, 'session-root-12345678.json'),
       JSON.stringify({ record: { rows: { title: { val: '  分析本项目   架构  ' } } } }),
+      'utf8',
+    )
+    // Subagent projcache (stored without session- prefix) prefers subagent.identity.label over generic title
+    // Whitespace-only projcache title is ignored: no title/subagent/first-prompt text -> fallback title stays.
+    await writeFile(
+      join(projDir, 'session-nofiles-99999999.json'),
+      JSON.stringify({ record: { rows: { title: { val: '   ' } } } }),
       'utf8',
     )
     // Subagent projcache (stored without session- prefix) prefers subagent.identity.label over generic title

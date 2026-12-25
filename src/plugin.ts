@@ -522,6 +522,58 @@ function logWarn(ctx: Context, message: string): void {
   console.warn(message)
 }
 
+export function resolveRequestId(rawHeader: unknown): string {
+  return typeof rawHeader === 'string' && /^[A-Za-z0-9._-]{1,64}$/u.test(rawHeader) ? rawHeader : randomUUID()
+}
+
+type ReportResponseFormat = 'html' | 'csv' | 'json'
+
+interface HttpResponseSpec {
+  readonly status: number
+  readonly headers: Readonly<Record<string, string>>
+  readonly body?: string | undefined
+}
+
+const withNoStoreHeaders = (requestId: string, headers: Record<string, string>): Record<string, string> => ({
+  ...headers,
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'x-request-id': requestId,
+})
+
+const jsonResponseHeaders = (requestId: string): Record<string, string> =>
+  withNoStoreHeaders(requestId, { 'content-type': 'application/json; charset=utf-8' })
+
+const csvResponseHeaders = (requestId: string): Record<string, string> =>
+  withNoStoreHeaders(requestId, {
+    'content-type': 'text/csv; charset=utf-8',
+    'content-disposition': 'attachment; filename="dsh-token-governor-bi.csv"',
+  })
+
+const htmlResponseHeaders = (requestId: string, nonce: string): Record<string, string> =>
+  withNoStoreHeaders(requestId, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; frame-ancestors 'none'`,
+  })
+
+const jsonResponseSpec = (requestId: string, payload: unknown, status = 200): HttpResponseSpec => ({
+  status,
+  headers: jsonResponseHeaders(requestId),
+  body: JSON.stringify(payload),
+})
+
+const errorResponseSpec = (requestId: string): HttpResponseSpec =>
+  jsonResponseSpec(requestId, { error: 'Internal Server Error', code: 'report_failed', requestId }, 500)
+
+const textResponseSpec = (requestId: string, status: number, body: string): HttpResponseSpec => ({
+  status,
+  headers: withNoStoreHeaders(requestId, { 'content-type': 'text/plain; charset=utf-8' }),
+  body,
+})
+
+const toFetchResponse = (spec: HttpResponseSpec): Response =>
+  new Response(spec.body ?? null, { status: spec.status, headers: spec.headers })
+
 function isExplicitSystemRewrite(event: SessionEvent): boolean {
   const op = (event as { surfaceOp?: unknown }).surfaceOp
   if (op !== undefined && op !== 'append') return true
@@ -739,6 +791,18 @@ export function apply(ctx: Context, config: Config): void {
   const getUserQuestions = (agent?: Agent): MinimalUserQuestionsService | undefined =>
     resolveService<MinimalUserQuestionsService>('userQuestions', agent)
 
+  // Sticky scoped-service observations: an isolated agent.ctx may have more services than root ctx,
+  // and later agents without those services must not turn a previously observed true back into false.
+  const observedScopedServices = { tokenMeter: false, compaction: false, toolResultPruner: false, spillStore: false }
+  let lastScopedAgent: WeakRef<Agent> | undefined
+  const observeScopedServices = (agent: Agent): void => {
+    lastScopedAgent = new WeakRef(agent)
+    if (getTokenMeter(agent) !== undefined) observedScopedServices.tokenMeter = true
+    if (getCompaction(agent) !== undefined) observedScopedServices.compaction = true
+    if (getPruner(agent) !== undefined) observedScopedServices.toolResultPruner = true
+    if (getSpillStore(agent) !== undefined) observedScopedServices.spillStore = true
+  }
+
   const isFullPowerActive = (session: Session): boolean => {
     const store = getFullPowerStore()
     const own = store.get(session.id)
@@ -760,6 +824,7 @@ export function apply(ctx: Context, config: Config): void {
 
   // 1. Subagent reasoningEffort capping on agent/created + defensive pre-execute subagent validation
   ctx.on('agent/created', async ({ agent, signal }: { agent: Agent; signal?: AbortSignal }): Promise<undefined> => {
+    observeScopedServices(agent)
     sessionAgents.set(agent.session, agent)
     const subagent = isSubagentSession(agent.session)
     if (subagent) ledger.getOrCreate(agent.session.id).isSubagent = true
@@ -927,6 +992,7 @@ export function apply(ctx: Context, config: Config): void {
       payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal },
       next: () => Promise<PreStepDecision>,
     ): Promise<PreStepDecision> => {
+      observeScopedServices(payload.agent)
       const decision = await next()
       if (!config.enabled || decision.kind === 'reject' || payload.signal.aborted) return decision
 
@@ -1244,6 +1310,7 @@ export function apply(ctx: Context, config: Config): void {
     },
     recordInput: false,
     handler: async (inv: CommandInvocation): Promise<CommandResult> => {
+      observeScopedServices(inv.agent)
       const tokens = inv.rawInput.trim().toLowerCase().split(/\s+/u).filter(Boolean)
       const sub = tokens[0] || 'status'
       const session = inv.agent.session
@@ -1499,16 +1566,31 @@ export function apply(ctx: Context, config: Config): void {
 
   const buildSummaryPayload = async () => {
     const companions = detectCompanionPlugins()
+    const scopedAgent = lastScopedAgent?.deref()
+    // Flush and build first: storage health must reflect this request's ledger drain, not a pre-flush snapshot.
+    const report = await loadLiveReport()
+    const storage =
+      ledgerStore !== undefined
+        ? { mode: 'persistent' as const, ...ledgerStore.getHealth() }
+        : {
+            mode: 'disabled' as const,
+            healthy: true,
+            pendingSessions: 0,
+            writeErrors: 0,
+            lastErrorCode: null,
+            lastErrorAt: null,
+          }
     return {
-      ...(await loadLiveReport()),
+      ...report,
       pluginVersion: PLUGIN_VERSION,
       runtimeDiagnostics: {
         services: {
-          tokenMeter: Boolean(getTokenMeter()),
-          compaction: Boolean(getCompaction()),
-          toolResultPruner: Boolean(getPruner()),
-          spillStore: Boolean(getSpillStore()),
+          tokenMeter: Boolean(getTokenMeter(scopedAgent)) || observedScopedServices.tokenMeter,
+          compaction: Boolean(getCompaction(scopedAgent)) || observedScopedServices.compaction,
+          toolResultPruner: Boolean(getPruner(scopedAgent)) || observedScopedServices.toolResultPruner,
+          spillStore: Boolean(getSpillStore(scopedAgent)) || observedScopedServices.spillStore,
         },
+        storage,
         coopMode: {
           tokenStride: companions.tokenStride,
           anchoredPreset: companions.anchoredPreset,
@@ -1523,6 +1605,58 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
+  const buildReportResponseSpec = async (
+    format: ReportResponseFormat,
+    requestId: string,
+    includeBody: boolean,
+  ): Promise<HttpResponseSpec> => {
+    if (format === 'json') {
+      return includeBody
+        ? jsonResponseSpec(requestId, await buildSummaryPayload())
+        : { status: 200, headers: jsonResponseHeaders(requestId) }
+    }
+    if (format === 'csv') {
+      return includeBody
+        ? { status: 200, headers: csvResponseHeaders(requestId), body: renderBiCsv(await loadLiveReport()) }
+        : { status: 200, headers: csvResponseHeaders(requestId) }
+    }
+    const nonce = randomUUID().replace(/-/gu, '')
+    if (!includeBody) return { status: 200, headers: htmlResponseHeaders(requestId, nonce) }
+    return {
+      status: 200,
+      headers: htmlResponseHeaders(requestId, nonce),
+      body: renderBiHtml(await loadLiveReport(), {
+        scriptNonce: nonce,
+        defaultLocale: config.dashboardDefaultLocale,
+        pageSize: config.dashboardPageSize,
+        pluginVersion: PLUGIN_VERSION,
+      }),
+    }
+  }
+
+  const sendWebResponse = (res: ServerResponse, spec: HttpResponseSpec): void => {
+    res.statusCode = spec.status
+    for (const [name, value] of Object.entries(spec.headers)) res.setHeader(name, value)
+    res.end(spec.body ?? '')
+  }
+
+  const sendWebErrorResponse = (res: ServerResponse, requestId: string): void => {
+    const spec = errorResponseSpec(requestId)
+    res.statusCode = spec.status
+    for (const [name, value] of Object.entries(spec.headers)) {
+      try {
+        res.setHeader(name, value)
+      } catch {
+        // Broken sockets may reject individual headers; keep trying so the JSON error body and status still go out.
+      }
+    }
+    try {
+      res.end(spec.body ?? '')
+    } catch {
+      // The response stream is already unusable; never rethrow from the error path.
+    }
+  }
+
   // 7a. Official DSH 0.3 authenticated Fetch route (/api/dsh-token-governor) — works over Electron Desktop IPC AND dsh web HTTP.
   ctx.inject(['connection'], (connCtx) => {
     const conn = (connCtx as { connection?: MinimalConnectionHandle }).connection
@@ -1534,57 +1668,19 @@ export function apply(ctx: Context, config: Config): void {
           methods: ['GET'],
           requestBody: 'none',
           fetch: async (request: Request): Promise<Response> => {
+            let requestId: string = randomUUID()
             try {
+              requestId = resolveRequestId(request.headers.get('x-request-id'))
               const url = new URL(request.url, 'http://localhost')
-              const fmt = url.searchParams.get('format')
-              if (fmt === 'csv') {
-                return new Response(renderBiCsv(await loadLiveReport()), {
-                  status: 200,
-                  headers: {
-                    'content-type': 'text/csv; charset=utf-8',
-                    'content-disposition': 'attachment; filename="dsh-token-governor-bi.csv"',
-                    'cache-control': 'no-store',
-                    'x-content-type-options': 'nosniff',
-                  },
-                })
-              }
-              if (fmt === 'html') {
-                const nonce = randomUUID().replace(/-/gu, '')
-                return new Response(
-                  renderBiHtml(await loadLiveReport(), {
-                    scriptNonce: nonce,
-                    defaultLocale: config.dashboardDefaultLocale,
-                    pageSize: config.dashboardPageSize,
-                    pluginVersion: PLUGIN_VERSION,
-                  }),
-                  {
-                    status: 200,
-                    headers: {
-                      'content-type': 'text/html; charset=utf-8',
-                      'cache-control': 'no-store',
-                      'x-content-type-options': 'nosniff',
-                      'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; frame-ancestors 'none'`,
-                    },
-                  },
-                )
-              }
-              return new Response(JSON.stringify(await buildSummaryPayload()), {
-                status: 200,
-                headers: {
-                  'content-type': 'application/json; charset=utf-8',
-                  'cache-control': 'no-store',
-                  'x-content-type-options': 'nosniff',
-                },
-              })
+              const rawFormat = url.searchParams.get('format')
+              const format: ReportResponseFormat = rawFormat === 'csv' || rawFormat === 'html' ? rawFormat : 'json'
+              return toFetchResponse(await buildReportResponseSpec(format, requestId, request.method !== 'HEAD'))
             } catch (err) {
               logWarn(
                 ctx,
-                `dsh-token-governor: /api/dsh-token-governor failed: ${err instanceof Error ? err.message : String(err)}`,
+                `dsh-token-governor: /api/dsh-token-governor failed (requestId=${requestId}): ${err instanceof Error ? err.message : String(err)}`,
               )
-              return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
-                status: 500,
-                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-              })
+              return toFetchResponse(errorResponseSpec(requestId))
             }
           },
         }),
@@ -1599,19 +1695,20 @@ export function apply(ctx: Context, config: Config): void {
 
     const LOOPBACK_RE = /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/u
 
-    const authorize = (req: IncomingMessage, res: ServerResponse): boolean => {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.statusCode = 405
-        res.end('Method Not Allowed')
+    const authorize = (req: IncomingMessage, res: ServerResponse, requestId: string): boolean => {
+      const reject = (status: number, message: string): false => {
+        sendWebResponse(res, textResponseSpec(requestId, status, message))
         return false
       }
+      if (req.method !== 'GET' && req.method !== 'HEAD') return reject(405, 'Method Not Allowed')
       const conn = webCtx.get?.('connection') as MinimalConnectionHandle | undefined
       if (typeof conn?.requestRejection === 'function') {
         const rej = conn.requestRejection({ headers: req.headers, method: req.method, url: req.url })
         if (rej !== undefined && rej !== null) {
-          res.statusCode = typeof rej === 'number' ? rej : rej.status
-          res.end(typeof rej === 'number' ? 'Unauthorized' : (rej.message ?? 'Unauthorized'))
-          return false
+          return reject(
+            typeof rej === 'number' ? rej : rej.status,
+            typeof rej === 'number' ? 'Unauthorized' : (rej.message ?? 'Unauthorized'),
+          )
         }
         return true
       }
@@ -1620,57 +1717,46 @@ export function apply(ctx: Context, config: Config): void {
       // absence of proxy forwarding headers, and non-cross-site origin.
       const peer = req.socket?.remoteAddress
       if (typeof peer !== 'string' || !LOOPBACK_RE.test(peer)) {
-        res.statusCode = 403
-        res.end('Forbidden: loopback access only')
-        return false
+        return reject(403, 'Forbidden: loopback access only')
       }
       if (req.headers['x-forwarded-for'] !== undefined || req.headers.forwarded !== undefined) {
-        res.statusCode = 403
-        res.end('Forbidden: proxied requests require connection authentication')
-        return false
+        return reject(403, 'Forbidden: proxied requests require connection authentication')
       }
       const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : ''
       if (!/^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])(?::\d+)?$/iu.test(hostHeader)) {
-        res.statusCode = 403
-        res.end('Forbidden: loopback host required')
-        return false
+        return reject(403, 'Forbidden: loopback host required')
       }
       if (req.headers['sec-fetch-site'] === 'cross-site') {
-        res.statusCode = 403
-        res.end('Forbidden: cross-site request')
-        return false
+        return reject(403, 'Forbidden: cross-site request')
       }
       const origin = req.headers.origin
       if (typeof origin === 'string' && origin.length > 0) {
         try {
           const parsed = new URL(origin)
           if (parsed.protocol !== 'dsh-app:' && parsed.host !== hostHeader) {
-            res.statusCode = 403
-            res.end('Forbidden: cross-origin request')
-            return false
+            return reject(403, 'Forbidden: cross-origin request')
           }
         } catch {
-          res.statusCode = 403
-          res.end('Forbidden: invalid origin')
-          return false
+          return reject(403, 'Forbidden: invalid origin')
         }
       }
       return true
     }
 
     const wrapHandler = (
-      fn: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+      fn: (req: IncomingMessage, res: ServerResponse, requestId: string) => Promise<void>,
     ): ((req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
       return async (req, res) => {
-        if (!authorize(req, res)) return
+        const requestId = resolveRequestId(req.headers?.['x-request-id'])
         try {
-          await fn(req, res)
+          if (!authorize(req, res, requestId)) return
+          await fn(req, res, requestId)
         } catch (err) {
-          logWarn(ctx, `dsh-token-governor: web route ${req.url ?? ''} failed: ${err instanceof Error ? err.message : String(err)}`)
-          if (!res.headersSent) {
-            res.statusCode = 500
-            res.end('Internal Server Error')
-          }
+          logWarn(
+            ctx,
+            `dsh-token-governor: web route ${req.url ?? ''} failed (requestId=${requestId}): ${err instanceof Error ? err.message : String(err)}`,
+          )
+          if (!res.headersSent) sendWebErrorResponse(res, requestId)
         }
       }
     }
@@ -1679,59 +1765,22 @@ export function apply(ctx: Context, config: Config): void {
       webServer.register({
         kind: 'exact',
         path: '/token-governor',
-        handler: wrapHandler(async (req, res) => {
-          const nonce = randomUUID().replace(/-/gu, '')
-          res.statusCode = 200
-          res.setHeader('Content-Type', 'text/html; charset=utf-8')
-          res.setHeader('Cache-Control', 'no-store')
-          res.setHeader('X-Content-Type-Options', 'nosniff')
-          res.setHeader(
-            'Content-Security-Policy',
-            `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; frame-ancestors 'none'`,
-          )
-          if (req.method === 'HEAD') {
-            res.end()
-            return
-          }
-          res.end(
-            renderBiHtml(await loadLiveReport(), {
-              scriptNonce: nonce,
-              defaultLocale: config.dashboardDefaultLocale,
-              pageSize: config.dashboardPageSize,
-              pluginVersion: PLUGIN_VERSION,
-            }),
-          )
+        handler: wrapHandler(async (req, res, requestId) => {
+          sendWebResponse(res, await buildReportResponseSpec('html', requestId, req.method !== 'HEAD'))
         }),
       }),
       webServer.register({
         kind: 'exact',
         path: '/token-governor/api/summary',
-        handler: wrapHandler(async (req, res) => {
-          res.statusCode = 200
-          res.setHeader('Content-Type', 'application/json; charset=utf-8')
-          res.setHeader('Cache-Control', 'no-store')
-          res.setHeader('X-Content-Type-Options', 'nosniff')
-          if (req.method === 'HEAD') {
-            res.end()
-            return
-          }
-          res.end(JSON.stringify(await buildSummaryPayload()))
+        handler: wrapHandler(async (req, res, requestId) => {
+          sendWebResponse(res, await buildReportResponseSpec('json', requestId, req.method !== 'HEAD'))
         }),
       }),
       webServer.register({
         kind: 'exact',
         path: '/token-governor/api/export.csv',
-        handler: wrapHandler(async (req, res) => {
-          res.statusCode = 200
-          res.setHeader('Content-Type', 'text/csv; charset=utf-8')
-          res.setHeader('Content-Disposition', 'attachment; filename="dsh-token-governor-bi.csv"')
-          res.setHeader('Cache-Control', 'no-store')
-          res.setHeader('X-Content-Type-Options', 'nosniff')
-          if (req.method === 'HEAD') {
-            res.end()
-            return
-          }
-          res.end(renderBiCsv(await loadLiveReport()))
+        handler: wrapHandler(async (req, res, requestId) => {
+          sendWebResponse(res, await buildReportResponseSpec('csv', requestId, req.method !== 'HEAD'))
         }),
       }),
     ]
