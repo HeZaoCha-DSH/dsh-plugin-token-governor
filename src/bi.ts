@@ -1,8 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { lstat, readdir, readFile } from 'node:fs/promises'
 import { availableParallelism } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import {
@@ -20,6 +19,7 @@ import {
   resolveDefaultScanCachePath,
   resolveDefaultSessionsDir,
   toLedgerRecord,
+  writeFileSafeAtomic,
   type LedgerRecord,
 } from './ledger-store.js'
 import { sliceHeadCodePoints } from './slicer.js'
@@ -255,7 +255,6 @@ async function loadDiskScanCache(cachePath: string): Promise<void> {
 }
 
 async function saveDiskScanCache(cachePath: string): Promise<void> {
-  const tmpPath = `${cachePath}.${process.pid}.${randomUUID()}.tmp`
   try {
     try {
       const st = await lstat(cachePath)
@@ -263,15 +262,14 @@ async function saveDiskScanCache(cachePath: string): Promise<void> {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return
     }
-    await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 })
     const entries = Object.create(null) as Record<string, ScannedLogSummary | null>
     for (const [k, v] of scanSummaryCache.entries()) {
       if (!FORBIDDEN_CACHE_KEYS.has(k)) entries[k] = v
     }
-    await writeFile(tmpPath, JSON.stringify({ v: 2, entries }), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    await rename(tmpPath, cachePath)
+    // Reuse the shared symlink-safe atomic writer; writeFileSafeAtomic re-checks the symlink and cleans its temp file.
+    await writeFileSafeAtomic(cachePath, JSON.stringify({ v: 2, entries }))
   } catch {
-    await unlink(tmpPath).catch(() => undefined)
+    // Best-effort scan cache: a write failure must never break BI scanning.
   }
 }
 

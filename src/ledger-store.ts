@@ -8,6 +8,8 @@ import type { CacheDropCause, SessionStats } from './telemetry.js'
 
 /** Rotate active JSONL ledger once it exceeds 20 MiB to keep daemon disk footprint bounded. */
 const MAX_LEDGER_BYTES = 20 * 1024 * 1024
+/** Upper bound on distinct session snapshots buffered for the next coalesced append (oldest LRU key is evicted). */
+export const MAX_PENDING_SESSIONS = 512
 
 export interface LedgerRecord {
   readonly v: 1
@@ -40,6 +42,34 @@ export interface LedgerRecord {
   readonly adaptiveRelaxations?: number | undefined
   readonly imagesOffloaded?: number | undefined
   readonly llmRetries?: number | undefined
+}
+
+/** Storage write-health snapshot surfaced by runtime diagnostics; `pendingSessions` is the buffered LRU key count. */
+export interface LedgerHealth {
+  healthy: boolean
+  pendingSessions: number
+  writeErrors: number
+  lastErrorCode: string | null
+  lastErrorAt: number | null
+}
+
+/** Minimal stat surface used by the ledger writer (satisfied by `node:fs` `Stats`). */
+export interface LedgerFileStat {
+  readonly size: number
+  isSymbolicLink(): boolean
+}
+
+/**
+ * Injectable low-level filesystem operations; production defaults to `node:fs/promises`.
+ * Tests inject rename/append/lstat failures (e.g. Windows NTFS EPERM/EBUSY lock conflicts).
+ */
+export interface LedgerFsOps {
+  readonly mkdir?: ((path: string, options: { recursive: true; mode: number }) => Promise<unknown>) | undefined
+  readonly lstat?: ((path: string) => Promise<LedgerFileStat>) | undefined
+  readonly rename?: ((oldPath: string, newPath: string) => Promise<void>) | undefined
+  readonly appendFile?:
+    | ((path: string, data: string, options: { encoding: 'utf8'; mode: number }) => Promise<void>)
+    | undefined
 }
 
 export function resolveDshHome(): string {
@@ -149,6 +179,21 @@ function rotatedPathFor(filePath: string): string {
   return filePath.endsWith('.jsonl') ? `${filePath.slice(0, -6)}.1.jsonl` : `${filePath}.1`
 }
 
+const SYMLINK_REFUSED_CODE = 'LEDGER_SYMLINK_REFUSED'
+const STAT_FAILED_CODE = 'LEDGER_STAT_FAILED'
+const ROTATE_FAILED_CODE = 'LEDGER_ROTATE_FAILED'
+const APPEND_FAILED_CODE = 'LEDGER_APPEND_FAILED'
+const MKDIR_FAILED_CODE = 'LEDGER_MKDIR_FAILED'
+
+function errorCodeOf(err: unknown): string | null {
+  const code = (err as { code?: unknown } | null | undefined)?.code
+  return typeof code === 'string' && code.length > 0 ? code : null
+}
+
+function errorMessageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
 function isRecordObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null
 }
@@ -254,18 +299,50 @@ export async function readLedgerRecords(filePath: string): Promise<Map<string, L
   return bySession
 }
 
-/** Non-blocking serialized JSONL writer with symlink rejection and size-bounded rotation. */
+/**
+ * Bounded coalescing JSONL writer with symlink rejection and size-capped rotation.
+ * Enqueues buffer the latest serialized snapshot per session (LRU-bounded) and a single-flight
+ * drain batches them into one append, so bursts collapse while multi-session batches stay atomic.
+ */
 export class PersistentLedgerStore {
-  private writeQueue: Promise<void> = Promise.resolve()
+  private pendingBySession = new Map<string, string>()
+  private drainPromise: Promise<void> | null = null
   private dirReady = false
   private readonly maxBytes: number
+  private readonly fs: Required<LedgerFsOps>
+  private healthy = true
+  private writeErrors = 0
+  private lastErrorCode: string | null = null
+  private lastErrorAt: number | null = null
 
   constructor(
     readonly filePath: string,
     private readonly warn?: (msg: string) => void,
     maxBytes = MAX_LEDGER_BYTES,
+    fsOps?: LedgerFsOps,
   ) {
     this.maxBytes = Math.max(1024, maxBytes)
+    this.fs = {
+      mkdir: fsOps?.mkdir ?? mkdir,
+      lstat: fsOps?.lstat ?? lstat,
+      rename: fsOps?.rename ?? rename,
+      appendFile: fsOps?.appendFile ?? appendFile,
+    }
+  }
+
+  /**
+   * Storage health snapshot. `healthy` flips back to `true` after any successful append, while
+   * `writeErrors` (cumulative real failures) and `lastErrorCode`/`lastErrorAt` (most recent real
+   * failure or recoverable rotation lock conflict) are retained as diagnostics.
+   */
+  getHealth(): LedgerHealth {
+    return {
+      healthy: this.healthy,
+      pendingSessions: this.pendingBySession.size,
+      writeErrors: this.writeErrors,
+      lastErrorCode: this.lastErrorCode,
+      lastErrorAt: this.lastErrorAt,
+    }
   }
 
   enqueue(stats: SessionStats): void {
@@ -280,33 +357,117 @@ export class PersistentLedgerStore {
       return
     }
     const line = `${JSON.stringify(toLedgerRecord(stats))}\n`
-    this.writeQueue = this.writeQueue.then(async () => {
-      try {
-        if (!this.dirReady) {
-          await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
-          this.dirReady = true
-        }
-        try {
-          const info = await lstat(this.filePath)
-          if (info.isSymbolicLink()) {
-            throw new Error(`refusing to write through symlink at ${this.filePath}`)
-          }
-          if (info.size >= this.maxBytes) {
-            await rename(this.filePath, rotatedPathFor(this.filePath))
-          }
-        } catch (statErr) {
-          if ((statErr as NodeJS.ErrnoException)?.code !== 'ENOENT') throw statErr
-        }
-        await appendFile(this.filePath, line, { encoding: 'utf8', mode: 0o600 })
-      } catch (err) {
-        this.warn?.(
-          `dsh-token-governor: failed to persist ledger snapshot: ${err instanceof Error ? err.message : String(err)}`,
-        )
-      }
-    })
+    // Delete + re-insert refreshes LRU order so the most recently updated session is newest;
+    // a new key beyond the cap evicts the oldest key and keeps the map bounded.
+    this.pendingBySession.delete(stats.sessionId)
+    this.pendingBySession.set(stats.sessionId, line)
+    if (this.pendingBySession.size > MAX_PENDING_SESSIONS) {
+      this.pendingBySession.delete(this.pendingBySession.keys().next().value!)
+    }
+    this.ensureDraining()
   }
 
+  /** Wait until every buffered snapshot and in-flight append has completed (never rejects). */
   async flush(): Promise<void> {
-    await this.writeQueue
+    while (this.drainPromise !== null) {
+      await this.drainPromise
+    }
+  }
+
+  private ensureDraining(): void {
+    if (this.drainPromise === null) this.drainPromise = this.drain()
+  }
+
+  private async drain(): Promise<void> {
+    while (this.pendingBySession.size > 0) {
+      // Yield one event-loop turn before taking the batch so a burst of enqueues in the same tick
+      // (e.g. 100 updates to one session) collapses into the latest snapshot per session.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      const batch = this.pendingBySession
+      this.pendingBySession = new Map<string, string>()
+      const payload = Array.from(batch.values()).join('')
+      await this.persistBatch(payload)
+    }
+    // Synchronous hand-off: pending can only grow while drainPromise is non-null, so any enqueue
+    // after this point starts a fresh drain via ensureDraining() and flush() keeps awaiting.
+    this.drainPromise = null
+  }
+
+  private async persistBatch(payload: string): Promise<void> {
+    if (!this.dirReady) {
+      try {
+        await this.fs.mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
+        this.dirReady = true
+      } catch (err) {
+        this.recordFailure(err, MKDIR_FAILED_CODE)
+        return
+      }
+    }
+    let size = 0
+    try {
+      const info = await this.fs.lstat(this.filePath)
+      if (info.isSymbolicLink()) {
+        this.recordFailure(
+          new Error(`refusing to write through symlink at ${this.filePath}`),
+          SYMLINK_REFUSED_CODE,
+        )
+        return
+      }
+      size = info.size
+    } catch (err) {
+      if (errorCodeOf(err) !== 'ENOENT') {
+        this.recordFailure(err, STAT_FAILED_CODE)
+        return
+      }
+    }
+    if (size >= this.maxBytes) {
+      try {
+        await this.fs.rename(this.filePath, rotatedPathFor(this.filePath))
+      } catch (err) {
+        const code = errorCodeOf(err)
+        if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+          // Windows NTFS lock conflict (e.g. a reader streaming the ledger): keep the snapshot.
+          this.lastErrorCode = code
+          this.lastErrorAt = Date.now()
+          if (size >= this.maxBytes * 2) {
+            this.writeErrors += 1
+            this.healthy = false
+            this.emitWarn(
+              `dsh-token-governor: ledger rotation blocked (${code}) and active ledger reached the ${this.maxBytes * 2}-byte hard cap (${size} bytes); refusing to append snapshot: ${errorMessageOf(err)}`,
+            )
+            return
+          }
+          this.emitWarn(
+            `dsh-token-governor: ledger rotation blocked (${code}); appending to active ledger (${size} bytes < ${this.maxBytes * 2}-byte hard cap): ${errorMessageOf(err)}`,
+          )
+        } else {
+          this.recordFailure(err, ROTATE_FAILED_CODE)
+          return
+        }
+      }
+    }
+    try {
+      await this.fs.appendFile(this.filePath, payload, { encoding: 'utf8', mode: 0o600 })
+    } catch (err) {
+      this.recordFailure(err, APPEND_FAILED_CODE)
+      return
+    }
+    this.healthy = true
+  }
+
+  private recordFailure(err: unknown, fallbackCode: string): void {
+    this.writeErrors += 1
+    this.healthy = false
+    this.lastErrorCode = errorCodeOf(err) ?? fallbackCode
+    this.lastErrorAt = Date.now()
+    this.emitWarn(`dsh-token-governor: failed to persist ledger snapshot: ${errorMessageOf(err)}`)
+  }
+
+  private emitWarn(message: string): void {
+    try {
+      this.warn?.(message)
+    } catch {
+      // A failing warn sink must never escape drain()/flush().
+    }
   }
 }
