@@ -49,7 +49,9 @@ dsh plugin --profile <profile-name> add dsh-token-governor --registry=https://np
 
 ## Slash Commands (0 Prompt Token Cost)
 
-- `/token-guard` or `/token-guard status` — Show current session token pressure, KV cache hit rate, cache-drop count, compounded token savings, and compaction count.
+- `/token-guard` or `/token-guard status` — Show current session token pressure, governance mode (Full-Power vs Standard), team status, KV cache hit rate, compounded token savings, and compaction count.
+- `/token-guard turbo [on | off | auto | status]` — Toggle Full-Power ("满血模式") for the current session across all companion plugins (also auto-triggered by prompt intent when `fullPowerMode = 'auto'`).
+- `/token-guard team [on | off | status]` — Inspect or toggle Agent Team Mode for the current session via DSH `agentTeams` (warns about 3x–5x higher token usage).
 - `/token-guard report [html|json|csv]` — Generate an offline interactive BI dashboard (or JSON/CSV export) comparing Before vs After sessions across `$DSH_HOME/sessions` and the persistent savings ledger.
 - `/token-guard prune` — Arm a deterministic open-turn tool-result prune (`ctx.toolResultPruner`) for the next turn step without writing out-of-turn replacement events.
 - `/token-guard compact` — Trigger immediate idle-session compaction via `ctx.compaction.compactNow`.
@@ -93,6 +95,8 @@ All thresholds are configurable in `cordis.patch.yml` or the DSH Plugins UI (hot
 | `adaptiveSpillReReadRate` | `0.3` | Auto-relax per-tool inline cap when spill re-read rate exceeds this threshold (`0` disables) |
 | `dashboardDefaultLocale` | `'auto'` | Built-in BI dashboard locale (`'auto'`, `'zh'`, or `'en'`) |
 | `dashboardPageSize` | `20` | Default rows per page in the BI session table (`5`–`100`) |
+| `fullPowerMode` | `'auto'` | Full-Power ("满血模式") policy: `'auto'` (intent + `/token-guard turbo`), `'on'`, or `'off'` |
+| `autoPromptTeamMode` | `true` | Request user permission via native DSH card before enabling Agent Team Mode on complex multi-module prompts |
 | `cacheDropRatioThreshold` | `0.3` | Relative drop in `cacheReadTokens` counted as a KV cache drop |
 | `cacheDropMinBaselineTokens` | `16384` | Minimum prior `cacheReadTokens` before evaluating cache drops |
 | `maxTrackedSessions` | `256` | Hard LRU bound on in-memory session telemetry entries |

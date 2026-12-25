@@ -2,6 +2,8 @@ import Schema from '@deepseek-ai/schemastery'
 
 export const EFFORT_OVERRIDES = ['inherit', 'off', 'low', 'medium', 'high'] as const
 export type EffortOverride = (typeof EFFORT_OVERRIDES)[number]
+export const FULL_POWER_MODES = ['auto', 'on', 'off'] as const
+export type FullPowerMode = (typeof FULL_POWER_MODES)[number]
 export const DASHBOARD_LOCALES = ['auto', 'zh', 'en'] as const
 export type DashboardLocale = (typeof DASHBOARD_LOCALES)[number]
 
@@ -68,6 +70,10 @@ export interface Config {
   dashboardDefaultLocale: DashboardLocale
   /** Default rows per page in the BI dashboard session table (5-100). */
   dashboardPageSize: number
+  /** Full-Power ("满血模式") policy: 'auto' detects prompt intent & /token-guard turbo, 'on' enables globally, 'off' disables auto-activation. */
+  fullPowerMode: FullPowerMode
+  /** Ask user permission via native option card before enabling Agent Team Mode on complex multi-module prompts. */
+  autoPromptTeamMode: boolean
 }
 
 export const DEFAULT_EXEMPT_TOOLS = ['todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
@@ -104,6 +110,8 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   adaptiveSpillReReadRate: Schema.number().min(0).max(1).default(0.3).description('落盘回读率自适应阈值：某工具截断落盘后被模型回读比例超过该值（默认 0.3 即 30%）时自动放宽该工具内联上限（0 为关闭）。'),
   dashboardDefaultLocale: Schema.union(DASHBOARD_LOCALES).default('auto').description('内置 BI 看板默认语言（auto 跟随系统/浏览器语言，可选 zh / en，支持看板内一键实时切换）。'),
   dashboardPageSize: Schema.natural().min(5).max(100).default(20).description('内置 BI 看板会话列表默认每页显示条数（5–100，支持在看板内切换 10/20/50/100）。'),
+  fullPowerMode: Schema.union(FULL_POWER_MODES).default('auto').description('满血模式策略：auto 根据用户提示词（如“满血模式 / 无限token / 极致质量”）或 /token-guard turbo 自动切换，on 全局启用，off 关闭自动触发。'),
+  autoPromptTeamMode: Schema.boolean().default(true).description('检测到多模块并行任务且团队模式未开启时，通过原生选项卡片向用户申请开启权限（附高 Token 消耗警示）。'),
 }) as unknown as Schema<Partial<Config>, Config>
 
 /** Fail fast at plugin mount when cross-field budget relationships are contradictory. */
