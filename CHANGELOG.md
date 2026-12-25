@@ -5,6 +5,13 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-25
+
+### Fixed
+- **Atomic Ledger & BI Cache Persistence, Windows Lock Tolerance & Health Probes (REQ-103)**: Added coalescing flush/`drain()`, `MAX_PENDING_SESSIONS = 512` bounding, `LedgerHealth` storage diagnostics (`runtimeDiagnostics.storage`), and Windows `EPERM`/`EBUSY`/`EACCES` rotation tolerance under a `2 * maxBytes` hard cap in `src/ledger-store.ts`; switched `saveDiskScanCache()` (`src/bi.ts`) to `writeFileSafeAtomic`; switched `lastScopedAgent` to `WeakRef` with sticky `observedScopedServices` and unified `connection.fetch` + `webServer` `HttpResponseSpec` with CRLF-safe `x-request-id` correlation and JSON `500` responses (`src/plugin.ts`).
+- **Multimodal Tool-Result Preservation & Idempotent Two-Phase Pruning (REQ-201)**: Split `textAlreadyPruned` and `imageAlreadyOffloaded` detection in `src/compactor.ts` and rebuilt `tool/result` `content` block-by-block so protected `image`, short `text`, and extension blocks survive unrelated text pruning or stale-image offloading across single-pass and two-phase runs without rewrite loops or net char miscounting.
+- **Full-Power Contract Alignment & Cleanup (REQ-202)**: Exported `resolveEffectiveConfig()` (`220K` root / `160K` subagent independent gating), added `syncFullPowerState()` across `agent/created`, `agent/pre-step`, and `/token-guard turbo auto` fallback writes (`{ enabled, source: 'config' }`), aligned Chinese/English Full-Power exit/entry vocabulary (`省流模式`, `standard mode`, `fullpower`, `turbo mode`), and cleared `toolSpillHealth` on plugin disposal.
+
 ## [1.9.0] - 2026-12-25
 
 ### Added
