@@ -166,6 +166,10 @@ export function detectFullPowerIntent(text: string): boolean | undefined {
     '停止满血',
     '回到标准模式',
     '切换标准模式',
+    '省流模式',
+    '切回省流',
+    '省流',
+    'standard mode',
     '省token模式',
     '省 token 模式',
     'disable full power',
@@ -191,12 +195,35 @@ export function detectFullPowerIntent(text: string): boolean | undefined {
     '极致质量',
     'full power',
     'full-power',
+    'fullpower',
     'unlimited token',
     'max quality mode',
+    'turbo mode',
     '满血',
   ]
   if (enables.some((p) => lower.includes(p))) return true
   return undefined
+}
+
+/**
+ * Pure full-power budget resolution. Root and subagent ceilings are relaxed independently:
+ * `maxContextTokens === 0` disables root compaction without blocking subagent relaxation,
+ * and `subagentMaxContextTokens === 0` likewise disables subagent relaxation only.
+ * Non-full-power calls return the original config object unchanged.
+ */
+export function resolveEffectiveConfig(config: Config, fullPower: boolean): Config {
+  if (!fullPower) return config
+  const maxContextTokens =
+    config.maxContextTokens > 0 ? Math.max(config.maxContextTokens, 220_000) : config.maxContextTokens
+  const retainRecentTokens =
+    config.maxContextTokens > 0
+      ? Math.min(Math.max(config.retainRecentTokens, 80_000), maxContextTokens - 1)
+      : config.retainRecentTokens
+  const subagentMaxContextTokens =
+    config.subagentMaxContextTokens > 0
+      ? Math.max(config.subagentMaxContextTokens, 160_000)
+      : config.subagentMaxContextTokens
+  return { ...config, maxContextTokens, retainRecentTokens, subagentMaxContextTokens }
 }
 
 function extractUserMessagesText(messages: readonly UserMessage[]): string {
@@ -803,6 +830,52 @@ export function apply(ctx: Context, config: Config): void {
     if (getSpillStore(agent) !== undefined) observedScopedServices.spillStore = true
   }
 
+  /**
+   * Resolve the effective Full-Power state with precedence: command > policy on/off > intent >
+   * parentSession inheritance > default false, and mirror derived state into the shared Map as
+   * source 'config' so token-stride / anchored-preset stay aligned.
+   *
+   * Only 'command' and (under auto) 'intent' entries are authoritative and never overwritten here;
+   * a 'config' entry is derived state and is corrected when stale. Policy on/off always yields a
+   * 'config' entry unless a command override is present; parent inheritance always does, including
+   * inherited false. Under auto with no intent/parent a missing entry stays absent (default false).
+   */
+  const syncFullPowerState = (session: Session): boolean => {
+    const store = getFullPowerStore()
+    const own = store.get(session.id)
+    if (own?.source === 'command') return own.enabled
+
+    const parentRaw = (session.header as { parentSession?: unknown } | undefined)?.parentSession
+    const parentId = typeof parentRaw === 'string' && parentRaw.length > 0 ? parentRaw : undefined
+
+    let active: boolean
+    let derived = false
+    if (config.fullPowerMode === 'on') {
+      active = true
+      derived = true
+    } else if (config.fullPowerMode === 'off') {
+      active = false
+      derived = true
+    } else if (own?.source === 'intent') {
+      // 'auto' + explicit intent is authoritative; never replace it with a derived 'config' entry.
+      return own.enabled
+    } else if (parentId !== undefined) {
+      active = Boolean(store.get(parentId)?.enabled)
+      derived = true
+    } else if (own !== undefined) {
+      // 'auto' without intent/parent: a leftover 'config' entry is derived state, not an override.
+      active = false
+    } else {
+      return false
+    }
+
+    const alreadySynced = own?.source === 'config' && own.enabled === active
+    // Policy on/off and parent inheritance always mirror a 'config' entry (updatedAt may refresh);
+    // under auto, only repair a stale derived 'config' entry without clobbering intent/command.
+    if (derived || !alreadySynced) setSharedFullPower(session.id, active, 'config')
+    return active
+  }
+
   const isFullPowerActive = (session: Session): boolean => {
     const store = getFullPowerStore()
     const own = store.get(session.id)
@@ -826,6 +899,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('agent/created', async ({ agent, signal }: { agent: Agent; signal?: AbortSignal }): Promise<undefined> => {
     observeScopedServices(agent)
     sessionAgents.set(agent.session, agent)
+    if (config.enabled) syncFullPowerState(agent.session)
     const subagent = isSubagentSession(agent.session)
     if (subagent) ledger.getOrCreate(agent.session.id).isSubagent = true
     if (!config.enabled || !subagent) return undefined
@@ -998,6 +1072,7 @@ export function apply(ctx: Context, config: Config): void {
 
       const { agent, turn, step, signal } = payload
       sessionAgents.set(agent.session, agent)
+      syncFullPowerState(agent.session)
 
       // Match DSH AgentLoop: skip empty initial wakes and emptied continuation rounds so finished turns never resurrect.
       if (decision.messages.length === 0 && (step === 1 || payload.messages.length > 0)) {
@@ -1088,19 +1163,7 @@ export function apply(ctx: Context, config: Config): void {
       const forcePrune = pendingManualPrunes.has(agent.session)
       if (forcePrune) pendingManualPrunes.delete(agent.session)
 
-      const stepConfig: Config =
-        fullPower && config.maxContextTokens > 0
-          ? {
-              ...config,
-              maxContextTokens: Math.max(config.maxContextTokens, 220_000),
-              retainRecentTokens: Math.min(
-                Math.max(config.retainRecentTokens, 80_000),
-                Math.max(config.maxContextTokens, 220_000) - 1,
-              ),
-              subagentMaxContextTokens:
-                config.subagentMaxContextTokens > 0 ? Math.max(config.subagentMaxContextTokens, 160_000) : 0,
-            }
-          : config
+      const stepConfig = resolveEffectiveConfig(config, fullPower)
 
       // Discrete watermark prune + balanced compaction inside the open turn (resolving scoped isolated services).
       await governPreStepCompaction(
@@ -1315,11 +1378,12 @@ export function apply(ctx: Context, config: Config): void {
       const sub = tokens[0] || 'status'
       const session = inv.agent.session
       const stats = ledger.getOrCreate(session.id)
-      const { ceiling } = effectiveBudgets(session, config)
+      const fullPower = syncFullPowerState(session)
+      const { ceiling } = effectiveBudgets(session, resolveEffectiveConfig(config, fullPower))
 
       if (sub === 'status') {
         const measured = getTokenMeter(inv.agent)?.measure(session)?.totalTokens
-        const fpActive = isFullPowerActive(session)
+        const fpActive = fullPower
         const teamState = getAgentTeams(inv.agent)?.isEnabled?.(inv.agent)
         const modeLine = `- Mode           : ${fpActive ? 'FULL-POWER (turbo)' : 'STANDARD GOVERNED'} (policy=${config.fullPowerMode}, team=${teamState === undefined ? 'unavailable' : teamState ? 'enabled' : 'disabled'})`
         return {
@@ -1347,9 +1411,11 @@ export function apply(ctx: Context, config: Config): void {
         }
         if (modeArg === 'auto') {
           getFullPowerStore().delete(session.id)
+          const fallbackActive = syncFullPowerState(session)
+          setSharedFullPower(session.id, fallbackActive, 'config')
           return {
             kind: 'success',
-            text: `[dsh-token-governor] Full-Power override cleared (policy=${config.fullPowerMode}).`,
+            text: `[dsh-token-governor] Full-Power override cleared (policy=${config.fullPowerMode}, effective=${fallbackActive ? 'ON' : 'OFF'}).`,
           }
         }
         if (modeArg === 'status') {
@@ -1797,5 +1863,6 @@ export function apply(ctx: Context, config: Config): void {
     }
     ledger.clear()
     inFlightCompactions.clear()
+    toolSpillHealth.clear()
   })
 }
