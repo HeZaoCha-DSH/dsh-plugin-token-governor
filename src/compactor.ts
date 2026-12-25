@@ -221,30 +221,47 @@ function inspectToolResultContent(event: SessionEvent): {
   textChars: number
   imageCount: number
   pathHint: string
-  alreadyPruned: boolean
+  textAlreadyPruned: boolean
+  imageAlreadyOffloaded: boolean
 } {
   const content = (
     event.data as { message?: { content?: readonly { type?: string; text?: string }[] } }
   )?.message?.content
-  if (!Array.isArray(content)) return { textChars: 0, imageCount: 0, pathHint: '', alreadyPruned: false }
+  if (!Array.isArray(content)) {
+    return { textChars: 0, imageCount: 0, pathHint: '', textAlreadyPruned: false, imageAlreadyOffloaded: false }
+  }
   let textChars = 0
   let imageCount = 0
   let pathHint = ''
+  let textAlreadyPruned = false
+  let imageStubSeen = false
   for (const b of content) {
     if (b?.type === 'image') {
       imageCount += 1
-    } else if (b?.type === 'text' && typeof b.text === 'string') {
-      if (b.text.startsWith(PRUNE_MARKER) || b.text.startsWith(IMAGE_OFFLOAD_MARKER)) {
-        return { textChars: 0, imageCount: 0, pathHint: '', alreadyPruned: true }
-      }
-      textChars += b.text.length
-      if (pathHint.length === 0) {
-        const m = /<path>([^<\r\n]{1,256})<\/path>/u.exec(b.text.slice(0, 600))
-        if (m?.[1]) pathHint = m[1].trim()
-      }
+      continue
+    }
+    if (b?.type !== 'text' || typeof b.text !== 'string') continue
+    if (b.text.startsWith(PRUNE_MARKER)) {
+      textAlreadyPruned = true
+      continue
+    }
+    if (b.text.startsWith(IMAGE_OFFLOAD_MARKER)) {
+      imageStubSeen = true
+      continue
+    }
+    textChars += b.text.length
+    if (pathHint.length === 0) {
+      const m = /<path>([^<\r\n]{1,256})<\/path>/u.exec(b.text.slice(0, 600))
+      if (m?.[1]) pathHint = m[1].trim()
     }
   }
-  return { textChars, imageCount, pathHint, alreadyPruned: false }
+  return {
+    textChars,
+    imageCount,
+    pathHint,
+    textAlreadyPruned,
+    imageAlreadyOffloaded: imageStubSeen && imageCount === 0,
+  }
 }
 
 function estimateEventTokensFallback(event: SessionEvent): number {
@@ -337,10 +354,9 @@ export async function pruneOldToolResultsBuiltIn(
     const ev = lookupEventBySeq(events, node.seq)
     if (ev === undefined || ev.type !== 'tool/result') continue
     const info = inspectToolResultContent(ev)
-    if (info.alreadyPruned) continue
 
     const offloadImg = canOffloadImage && info.imageCount > 0
-    const pruneText = !offloadImg && canPruneText && info.textChars >= PRUNE_MIN_TOOL_CHARS
+    const pruneText = canPruneText && !info.textAlreadyPruned && info.textChars >= PRUNE_MIN_TOOL_CHARS
     if (!offloadImg && !pruneText) continue
 
     const data = ev.data as {
@@ -355,19 +371,79 @@ export async function pruneOldToolResultsBuiltIn(
     }
     if (data?.message === undefined) continue
 
-    let stubText: string
-    let savedChars = 0
-    let savedImgTok = 0
-    if (offloadImg) {
-      savedImgTok = info.imageCount * IMAGE_BLOCK_EST_TOKENS
-      const pathPart = info.pathHint.length > 0 ? ` (${info.pathHint})` : ''
-      stubText = `${IMAGE_OFFLOAD_MARKER} ${info.imageCount} stale image(s)${pathPart} (~${savedImgTok.toLocaleString('en-US')} visual tok freed; call read_image if visual re-inspection is needed)]`
-    } else {
-      const approxRemovedTok = Math.max(1, Math.round(info.textChars / CHARS_PER_TOKEN_APPROX))
-      stubText = `${PRUNE_MARKER} (${info.textChars.toLocaleString('en-US')} chars / ~${approxRemovedTok.toLocaleString('en-US')} tok removed at high context watermark; re-run tool if exact details are needed)]`
-      savedChars = Math.max(0, info.textChars - stubText.length)
-      if (savedChars < 500) continue
+    const contentBlocks = Array.isArray(data.message.content) ? data.message.content : []
+    let imageBlocks = 0
+    for (const block of contentBlocks) {
+      if ((block as { type?: string } | null)?.type === 'image') imageBlocks += 1
     }
+    // Count only image blocks actually replaced in the rebuilt content (never images that stay protected).
+    const offloadImages = offloadImg && imageBlocks > 0
+    const imagesToOffload = offloadImages ? imageBlocks : 0
+    const savedImgTok = imagesToOffload * IMAGE_BLOCK_EST_TOKENS
+
+    let imageStubText = ''
+    if (offloadImages) {
+      const pathPart = info.pathHint.length > 0 ? ` (${info.pathHint})` : ''
+      imageStubText = `${IMAGE_OFFLOAD_MARKER} ${imagesToOffload} stale image(s)${pathPart} (~${savedImgTok.toLocaleString('en-US')} visual tok freed; call read_image if visual re-inspection is needed)]`
+    }
+
+    let pruneStubText = ''
+    if (pruneText) {
+      const approxRemovedTok = Math.max(1, Math.round(info.textChars / CHARS_PER_TOKEN_APPROX))
+      pruneStubText = `${PRUNE_MARKER} (${info.textChars.toLocaleString('en-US')} chars / ~${approxRemovedTok.toLocaleString('en-US')} tok removed at high context watermark; re-run tool if exact details are needed)]`
+    }
+
+    // Rebuild content block-by-block: protected images, short text blocks, and unknown extension blocks
+    // must survive an unrelated prune/offload transform instead of being wiped by a whole-array replace.
+    const nextContent: unknown[] = []
+    let pruneStubEmitted = false
+    let imageStubEmitted = false
+    for (const block of contentBlocks) {
+      const type = (block as { type?: string } | null)?.type
+      const text = (block as { text?: unknown } | null)?.text
+      if (type === 'image') {
+        if (offloadImages) {
+          if (!imageStubEmitted) {
+            nextContent.push({ type: 'text', text: imageStubText })
+            imageStubEmitted = true
+          }
+        } else {
+          nextContent.push(block)
+        }
+        continue
+      }
+      if (type === 'text' && typeof text === 'string') {
+        if (text.startsWith(PRUNE_MARKER)) {
+          if (!pruneText) nextContent.push(block)
+          continue
+        }
+        if (text.startsWith(IMAGE_OFFLOAD_MARKER)) {
+          // Preserve an existing offload stub when only text is pruned (two-phase offload -> prune);
+          // a fresh image offload replaces any stale stub with the current image count/path hint.
+          if (!offloadImages) nextContent.push(block)
+          continue
+        }
+        if (pruneText) {
+          if (!pruneStubEmitted) {
+            nextContent.push({ type: 'text', text: pruneStubText })
+            pruneStubEmitted = true
+          }
+        } else {
+          nextContent.push(block)
+        }
+        continue
+      }
+      nextContent.push(block)
+    }
+    if (pruneText && !pruneStubEmitted) nextContent.push({ type: 'text', text: pruneStubText })
+    if (offloadImages && !imageStubEmitted) nextContent.push({ type: 'text', text: imageStubText })
+
+    // Net text chars saved by the pure text replacement (original text -> prune stub). Image-stub
+    // characters belong to the separate image offload accounting (imagesOffloaded/imageTokensSaved),
+    // so charsRemoved stays identical whether offload happened in this pass or an earlier one.
+    const savedChars = pruneText ? Math.max(0, info.textChars - pruneStubText.length) : 0
+    // Net-gain guard for text-only pruning: never write an empty/harmful replacement.
+    if (!offloadImages && savedChars < 500) continue
 
     try {
       // Official DSH 0.3 Session.append positional tuple contract (`SessionEventInput`):
@@ -379,7 +455,7 @@ export async function pruneOldToolResultsBuiltIn(
           step: data.step ?? 0,
           message: {
             ...data.message,
-            content: [{ type: 'text', text: stubText }],
+            content: nextContent,
           } as unknown as SessionEvent<'tool/result'>['data']['message'],
         },
         {
@@ -388,14 +464,12 @@ export async function pruneOldToolResultsBuiltIn(
         },
       ]
       appendFn([replaceTuple])
-      if (offloadImg) {
-        imagesOffloaded += info.imageCount
+      if (savedChars > 0) charsRemoved += savedChars
+      if (imagesToOffload > 0) {
+        imagesOffloaded += imagesToOffload
         imageTokensSaved += savedImgTok
-        estRemaining = Math.max(0, estRemaining - savedImgTok)
-      } else {
-        charsRemoved += savedChars
-        estRemaining = Math.max(0, estRemaining - Math.round(savedChars / CHARS_PER_TOKEN_APPROX))
       }
+      estRemaining = Math.max(0, estRemaining - Math.round(savedChars / CHARS_PER_TOKEN_APPROX) - savedImgTok)
     } catch (err) {
       // If host rejects surface replace on this session (e.g. read-only or concurrent write), log and stop safely.
       warn?.(`dsh-token-governor: built-in prune append rejected: ${err instanceof Error ? err.message : String(err)}`)

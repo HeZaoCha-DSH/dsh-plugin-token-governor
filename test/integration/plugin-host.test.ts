@@ -18,6 +18,7 @@ import {
   detectFullPowerIntent,
   getFullPowerStore,
   resolveCappedEffort,
+  resolveEffectiveConfig,
   resolveRequestId,
   setSharedFullPower,
   shouldSuggestTeamMode,
@@ -1635,6 +1636,182 @@ describe('DSH 0.3 Cordis host integration, scope isolation, AgentModel selection
 
     await fork.dispose()
     fpStore.clear()
+  })
+
+  it('mirrors fullPowerMode:on and parentSession inheritance into the shared Map and keeps policy fallback on turbo auto', async () => {
+    const fpStore = getFullPowerStore()
+    fpStore.clear()
+    const signal = new AbortController().signal
+    const { ctx, registeredCommands } = createMockHost({})
+    const fork = ctx.plugin(governorPlugin, {
+      ledgerPath: 'off',
+      fullPowerMode: 'on',
+      autoPromptTeamMode: false,
+    })
+    await Promise.resolve()
+    try {
+      const root = makeAgent('fp-policy-root')
+      const child = makeAgent('fp-policy-child', {
+        origin: 'subagent',
+        delegationDepth: 1,
+        parentSession: 'fp-policy-root',
+      })
+      await ctx.serial('agent/created', { agent: root, source: 'startup', signal })
+      expect(fpStore.get('fp-policy-root')).toMatchObject({ enabled: true, source: 'config' })
+      await ctx.serial('agent/created', { agent: child, source: 'startup', signal })
+      expect(fpStore.get('fp-policy-child')).toMatchObject({ enabled: true, source: 'config' })
+
+      const cmd = registeredCommands.get('token-guard')!
+      const runCmd = (rawInput: string) =>
+        cmd.handler({ commandId: `c-${rawInput}` as CommandInvocation['commandId'], agent: root, rawInput, attachments: [], signal })
+      expect((await runCmd('turbo off')).text).toContain('DISABLED')
+      expect(fpStore.get('fp-policy-root')).toMatchObject({ enabled: false, source: 'command' })
+      // turbo auto clears the command override and falls back to policy=on, writing config state for anchored-preset.
+      expect((await runCmd('turbo auto')).text).toContain('cleared')
+      expect(fpStore.get('fp-policy-root')).toMatchObject({ enabled: true, source: 'config' })
+    } finally {
+      await fork.dispose()
+      fpStore.clear()
+    }
+  })
+
+  it('inherits a command-enabled parent into subagent config state and repairs stale derived config on the next pre-step', async () => {
+    const fpStore = getFullPowerStore()
+    fpStore.clear()
+    const signal = new AbortController().signal
+    const { ctx, registeredCommands } = createMockHost({})
+    const fork = ctx.plugin(governorPlugin, {
+      ledgerPath: 'off',
+      fullPowerMode: 'auto',
+      autoPromptTeamMode: false,
+    })
+    await Promise.resolve()
+    try {
+      const root = makeAgent('fp-inherit-root')
+      const child = makeAgent('fp-inherit-child', {
+        origin: 'subagent',
+        delegationDepth: 1,
+        parentSession: 'fp-inherit-root',
+      })
+      await ctx.serial('agent/created', { agent: root, source: 'startup', signal })
+      expect(fpStore.get('fp-inherit-root')).toBeUndefined()
+      const cmd = registeredCommands.get('token-guard')!
+      const runCmd = (rawInput: string, agent: Agent = root) =>
+        cmd.handler({ commandId: `c-${rawInput}` as CommandInvocation['commandId'], agent, rawInput, attachments: [], signal })
+      await runCmd('turbo on')
+      expect(fpStore.get('fp-inherit-root')).toMatchObject({ enabled: true, source: 'command' })
+      await ctx.serial('agent/created', { agent: child, source: 'startup', signal })
+      expect(fpStore.get('fp-inherit-child')).toMatchObject({ enabled: true, source: 'config' })
+      expect(fpStore.get('fp-inherit-root')?.source).toBe('command')
+
+      expect((await runCmd('turbo auto')).text).toContain('cleared')
+      expect(fpStore.get('fp-inherit-root')).toMatchObject({ enabled: false, source: 'config' })
+      // Pre-step sync corrects the child's stale {enabled:true, source:'config'} derived entry.
+      await ctx.waterfall(
+        'agent/pre-step',
+        { agent: child, messages: [userMsg('sub work')], turn: 1, step: 1, signal, modelSelection: child.getSelectedModel() },
+        async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [userMsg('sub work')] }),
+      )
+      expect(fpStore.get('fp-inherit-child')).toMatchObject({ enabled: false, source: 'config' })
+      const childStatus = await runCmd('status', child)
+      expect(childStatus.text).toContain('STANDARD GOVERNED')
+      expect(childStatus.text).toContain('110,000 tok')
+    } finally {
+      await fork.dispose()
+      fpStore.clear()
+    }
+  })
+
+  it('reports the 220,000 tok relaxed ceiling in /token-guard status and writes explicit false/config state on turbo auto', async () => {
+    const fpStore = getFullPowerStore()
+    fpStore.clear()
+    const signal = new AbortController().signal
+    const { ctx, registeredCommands } = createMockHost({})
+    const fork = ctx.plugin(governorPlugin, { ledgerPath: 'off', fullPowerMode: 'auto', autoPromptTeamMode: false })
+    await Promise.resolve()
+    try {
+      const agent = makeAgent('fp-turbo-ceiling')
+      await ctx.serial('agent/created', { agent, source: 'startup', signal })
+      const cmd = registeredCommands.get('token-guard')!
+      const runCmd = (rawInput: string) =>
+        cmd.handler({ commandId: `c-${rawInput}` as CommandInvocation['commandId'], agent, rawInput, attachments: [], signal })
+      const defaultStatus = await runCmd('status')
+      expect(defaultStatus.text).toContain('180,000 tok')
+      expect(defaultStatus.text).toContain('STANDARD GOVERNED')
+      expect((await runCmd('turbo on')).text).toContain('ENABLED')
+      const fullStatus = await runCmd('status')
+      expect(fullStatus.text).toContain('FULL-POWER')
+      expect(fullStatus.text).toContain('220,000 tok')
+      const autoResult = await runCmd('turbo auto')
+      expect(autoResult.text).toContain('cleared')
+      expect(fpStore.get('fp-turbo-ceiling')).toMatchObject({ enabled: false, source: 'config' })
+      expect((await runCmd('status')).text).toContain('180,000 tok')
+    } finally {
+      await fork.dispose()
+      fpStore.clear()
+    }
+  })
+
+  it('independently relaxes the subagent ceiling to 160,000 tok under full power when maxContextTokens is 0', async () => {
+    const fpStore = getFullPowerStore()
+    fpStore.clear()
+    const signal = new AbortController().signal
+    const { ctx, registeredCommands } = createMockHost({})
+    const fork = ctx.plugin(governorPlugin, {
+      ledgerPath: 'off',
+      fullPowerMode: 'on',
+      maxContextTokens: 0,
+      subagentMaxContextTokens: 110_000,
+      autoPromptTeamMode: false,
+    })
+    await Promise.resolve()
+    try {
+      const child = makeAgent('fp-subagent-ceiling', {
+        origin: 'subagent',
+        delegationDepth: 1,
+        parentSession: 'fp-subagent-ceiling-parent',
+      })
+      await ctx.serial('agent/created', { agent: child, source: 'startup', signal })
+      expect(fpStore.get('fp-subagent-ceiling')).toMatchObject({ enabled: true, source: 'config' })
+      const cmd = registeredCommands.get('token-guard')!
+      const runCmd = (rawInput: string, agent: Agent) =>
+        cmd.handler({ commandId: `c-${rawInput}` as CommandInvocation['commandId'], agent, rawInput, attachments: [], signal })
+      const subStatus = await runCmd('status', child)
+      expect(subStatus.text).toContain('FULL-POWER')
+      expect(subStatus.text).toContain('160,000 tok')
+      const root = makeAgent('fp-root-ceiling-disabled')
+      const rootStatus = await runCmd('status', root)
+      expect(rootStatus.text).toContain('FULL-POWER')
+      expect(rootStatus.text).toContain('ceiling disabled')
+
+      const partial = {
+        maxContextTokens: 0,
+        retainRecentTokens: 48_000,
+        subagentMaxContextTokens: 110_000,
+      } as unknown as Parameters<typeof resolveEffectiveConfig>[0]
+      const relaxed = resolveEffectiveConfig(partial, true)
+      expect(relaxed.maxContextTokens).toBe(0)
+      expect(relaxed.retainRecentTokens).toBe(48_000)
+      expect(relaxed.subagentMaxContextTokens).toBe(160_000)
+      expect(resolveEffectiveConfig(partial, false)).toBe(partial)
+    } finally {
+      await fork.dispose()
+      fpStore.clear()
+    }
+  })
+
+  it('aligns Full-Power exit/entry vocabulary for Chinese and English prompts', () => {
+    expect(detectFullPowerIntent('切回省流模式')).toBe(false)
+    expect(detectFullPowerIntent('省流模式')).toBe(false)
+    expect(detectFullPowerIntent('切回省流')).toBe(false)
+    expect(detectFullPowerIntent('省流')).toBe(false)
+    expect(detectFullPowerIntent('standard mode')).toBe(false)
+    expect(detectFullPowerIntent('fullpower')).toBe(true)
+    expect(detectFullPowerIntent('turbo mode')).toBe(true)
+    // Existing negation / enable / disable semantics remain intact.
+    expect(detectFullPowerIntent('不要满血模式，省点用')).toBeUndefined()
+    expect(detectFullPowerIntent('请退出满血模式')).toBe(false)
+    expect(detectFullPowerIntent('开启满血模式，不计token消耗')).toBe(true)
   })
 
   it('reports isolated agent.ctx services from real probes, keeps observed true sticky, and refreshes on /token-guard', async () => {
