@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { appendFile, lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { CacheDropCause, SessionStats } from './telemetry.js'
+import {
+  hasAnyContentGuardCount,
+  type CacheDropCause,
+  type ContentGuardStats,
+  type SessionStats,
+} from './telemetry.js'
 
 /** Rotate active JSONL ledger once it exceeds 20 MiB to keep daemon disk footprint bounded. */
 const MAX_LEDGER_BYTES = 20 * 1024 * 1024
@@ -42,6 +47,7 @@ export interface LedgerRecord {
   readonly adaptiveRelaxations?: number | undefined
   readonly imagesOffloaded?: number | undefined
   readonly llmRetries?: number | undefined
+  readonly contentGuard?: ContentGuardStats | undefined
 }
 
 /** Storage write-health snapshot surfaced by runtime diagnostics; `pendingSessions` is the buffered LRU key count. */
@@ -113,7 +119,13 @@ export async function writeFileSafeAtomic(filePath: string, content: string): Pr
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
   const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
   try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    const fh = await open(tmpPath, 'wx', 0o600)
+    try {
+      await fh.writeFile(content, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close()
+    }
     await rename(tmpPath, filePath)
   } catch (err) {
     await unlink(tmpPath).catch(() => undefined)
@@ -172,6 +184,7 @@ export function toLedgerRecord(stats: SessionStats): LedgerRecord {
     adaptiveRelaxations: stats.adaptiveRelaxations,
     imagesOffloaded: stats.imagesOffloaded,
     llmRetries: stats.llmRetries,
+    ...(stats.contentGuard === undefined ? {} : { contentGuard: { ...stats.contentGuard } }),
   }
 }
 
@@ -201,6 +214,25 @@ function isRecordObject(val: unknown): val is Record<string, unknown> {
 function numField(obj: Record<string, unknown>, key: string): number {
   const v = obj[key]
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
+}
+
+function safeIntField(obj: Record<string, unknown>, key: string): number {
+  const v = obj[key]
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0
+}
+
+function parseContentGuardField(raw: unknown): ContentGuardStats | undefined {
+  if (!isRecordObject(raw)) return undefined
+  return {
+    blockedInputs: safeIntField(raw, 'blockedInputs'),
+    redactedResults: safeIntField(raw, 'redactedResults'),
+    blockedResults: safeIntField(raw, 'blockedResults'),
+    blockedRequests: safeIntField(raw, 'blockedRequests'),
+    upstreamRefusals: safeIntField(raw, 'upstreamRefusals'),
+    retriesStopped: safeIntField(raw, 'retriesStopped'),
+    sanitizedNodes: safeIntField(raw, 'sanitizedNodes'),
+    incompleteScans: safeIntField(raw, 'incompleteScans'),
+  }
 }
 
 function parseLedgerLine(line: string): LedgerRecord | null {
@@ -245,6 +277,9 @@ function parseLedgerLine(line: string): LedgerRecord | null {
       adaptiveRelaxations: numField(raw, 'adaptiveRelaxations'),
       imagesOffloaded: numField(raw, 'imagesOffloaded'),
       llmRetries: numField(raw, 'llmRetries'),
+      ...(parseContentGuardField(raw.contentGuard) === undefined
+        ? {}
+        : { contentGuard: parseContentGuardField(raw.contentGuard) }),
     }
   } catch {
     return null
@@ -352,7 +387,8 @@ export class PersistentLedgerStore {
       stats.proactivePrunes === 0 &&
       stats.proactiveCompactions === 0 &&
       stats.effortAdjustments === 0 &&
-      stats.runawayHalts === 0
+      stats.runawayHalts === 0 &&
+      !hasAnyContentGuardCount(stats.contentGuard)
     ) {
       return
     }

@@ -5,6 +5,17 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-28
+
+### Added
+- **Content Safety Pre-Flight Guard, Tool-Output Redaction & Outbound Stream Check (REQ-401)**: Added opt-in `contentGuard` config subtree (default `enabled: false`), pure bounded-regex rule engine (`src/content-guard-rules.ts` with ReDoS rejection, window overlap & UTF-16 surrogate safety, built-in credential patterns, optional `pii`, and single-pass `[REDACTED]` rewriting), `agent/pre-step` pre-flight blocking without mutating user prompts, `tools/post-execute` redaction/blocking strictly before `deduplicateReads`, `sliceToolResultContent`, and `spillStore.saveText` (preserving non-text `image`/`file` blocks), and read-only deep-frozen `llm/stream` short-circuit termination.
+- **Upstream Sensitive-Word Stop-Retry & Non-Echo Diagnostics (REQ-402)**: Added dual DSH `0.3.x` (`agent/request-error`) and `0.4.x` (`agent/request-finish`) refusal classification stopping downstream `mode: 'always'` retries for `CONTENT_REFUSED` or HTTP `400` with exact `sensitive_words_detected` token without swallowing ordinary errors; added zero-text `GuardSummaryStore` (LRU bounded, max 16 summaries/session), `/token-guard guard [status|rules|test]`, `runtimeDiagnostics.contentGuard`, `reportEpoch` cache-invalidation guard, and BI/ledger accounting for zero-call blocked sessions plus prompt-title redaction (`redactSessionTitles`).
+- **Safe History Sanitization & Local-Only Bisect (REQ-403)**: Added `src/session-sanitizer.ts` (type-only `@deepseek-ai/dsh-session` import, zero runtime peer dependency) and `/token-guard sanitize [list|last [n]|apply <seq...> [confirm]|bisect confirm]` with generation-bound 60s previews, atomic single-batch `Session.append` `surfaceOp: replace` strictly for owned visible `tool/result` nodes (keeping raw append log and non-text blocks intact, checking `error`/`meta` safety), read-only guidance for non-replaceable roles (`user`/`assistant`/`developer`/`system`), and default-disabled local bounded bisection.
+- **DSH `0.4.x` Compatibility**: Widened `engines.dsh` and `peerDependencies` (`@deepseek-ai/dsh-{agent,llm,session,tools}`) to `>=0.3.0-rc.1 <0.5` and added dual `agent/request-error` + `agent/request-finish` support verified against `@deepseek-ai/dsh-*@0.4.0-rc.1`.
+
+### Fixed
+- **Atomic Whole-File Sync & Route Error Redaction**: Added `FileHandle.sync()` before rename in `writeFileSafeAtomic()` (`src/ledger-store.ts`), sanitized HTTP route error logs when `contentGuard` is active, and surfaced `event-unavailable` holes in sanitize previews.
+
 ## [1.9.1] - 2026-12-25
 
 ### Fixed
