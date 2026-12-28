@@ -719,4 +719,41 @@ describe('content-guard: plugin integration, dual 0.3/0.4 stop-retry, zero-call 
     expect(gsAfter.text).toContain('upstreamRefusal=2')
     expect(gsAfter.text).toContain('stopRetry=3')
   })
+
+  it('prepends stop-retry listeners ahead of pre-registered always-retry listeners on DSH 0.3 and 0.4', async () => {
+    const ctx = new Context()
+    ctx.logger = (() => ({ warn: () => {}, info: () => {}, debug: () => {} })) as never
+    const preRetry03 = vi.fn(async () => ({ kind: 'retry' as const }))
+    const preRetry04 = vi.fn(async () => ({ kind: 'retry' as const }))
+    ctx.on('agent/request-error' as never, preRetry03 as never, { global: true })
+    ctx.on('agent/request-finish' as never, preRetry04 as never, { global: true })
+
+    apply(
+      ctx,
+      Config({
+        ledgerPath: 'off',
+        autoPromptTeamMode: false,
+        contentGuard: { ...resolveContentGuardConfig(Config({})), enabled: true, blockPatterns: [SYNTH_BLOCK] },
+      }),
+    )
+
+    const session = { id: 's-prepend', header: { cwd: process.cwd(), origin: 'interactive' } }
+    const agent = { id: 'a-prepend', status: 'idle', session, ctx: { get: () => undefined }, options: { model: 'm' }, model: { current: () => ({ model: 'm' }), set: () => {} } }
+    const signal = new AbortController().signal
+
+    const r03 = await ctx.waterfall(
+      'agent/request-error' as never,
+      { agent, turn: 1, step: 1, failure: { status: 400, message: 'sensitive_words_detected', requestId: 'req-p03' }, signal } as never,
+      (async () => ({ kind: 'retry' })) as never,
+    )
+    const r04 = await ctx.waterfall(
+      'agent/request-finish' as never,
+      { agent, turn: 1, step: 2, attemptId: 'att-p04', reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: 'refused', requestId: 'req-p04' } }, signal } as never,
+      (async () => ({ kind: 'retry' })) as never,
+    )
+    expect(r03).toBeUndefined()
+    expect(r04).toBeUndefined()
+    expect(preRetry03).not.toHaveBeenCalled()
+    expect(preRetry04).not.toHaveBeenCalled()
+  })
 })

@@ -5,6 +5,11 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.2] - 2026-12-28
+
+### Fixed
+- **Prepend Stop-Retry Listeners & Exact DSH `0.4.x` Prerelease SemVer**: Registered `agent/request-error` and `agent/request-finish` listeners with `{ global: true, prepend: true }` so `dsh-token-governor` intercepts content refusals ahead of already-registered retry policies (with regression test); updated `engines.dsh` and `@deepseek-ai/dsh-*` `peerDependencies` to `>=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5` for strict npm SemVer prerelease matching, and normalized `repository.url` to `git+https://...`.
+
 ## [1.10.1] - 2026-12-28
 
 ### Fixed

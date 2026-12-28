@@ -1470,7 +1470,7 @@ export function apply(ctx: Context, config: Config): void {
       return undefined
     }
 
-    // DSH 0.3.x hook
+    // DSH 0.3.x hook — prepend ahead of already-registered retry listeners.
     ctx.on(
       'agent/request-error',
       async (
@@ -1480,7 +1480,7 @@ export function apply(ctx: Context, config: Config): void {
         const key = `${payload.agent.session.id}:${payload.turn}:${payload.step}:${isSafeProviderRequestId(payload.failure?.requestId) ?? 'none'}`
         return handleFailureDecision(payload.agent, payload.turn, payload.step, key, payload.failure, payload.signal, next)
       },
-      { global: true },
+      { global: true, prepend: true },
     )
 
     // DSH 0.4.x hook (replaces agent/request-error with agent/request-finish carrying FinishReason)
@@ -1498,7 +1498,7 @@ export function apply(ctx: Context, config: Config): void {
           },
           next: () => Promise<unknown>,
         ) => Promise<unknown>,
-        opts?: { global?: boolean },
+        opts?: { global?: boolean; prepend?: boolean },
       ) => () => void
     )(
       'agent/request-finish',
@@ -1517,7 +1517,7 @@ export function apply(ctx: Context, config: Config): void {
           next,
         )
       },
-      { global: true },
+      { global: true, prepend: true },
     )
   }
 

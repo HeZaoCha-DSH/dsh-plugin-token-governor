@@ -1,6 +1,6 @@
 {
   "name": "dsh-token-governor",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "type": "module",
   "sideEffects": false,
   "description": "Zero-prompt-bloat session context ceiling, oversized tool-result spill, content safety pre-flight guard, adaptive reasoning tiering, and KV cache-drop governance plugin for DeepSeek Harness 0.3/0.4",
@@ -8,7 +8,7 @@
   "author": "HeZaoCha",
   "repository": {
     "type": "git",
-    "url": "https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
+    "url": "git+https://github.com/HeZaoCha-DSH/dsh-plugin-token-governor.git"
   },
   "homepage": "https://cnb.cool/he.zaocha/Harness-Agent/context-governor",
   "bugs": {
@@ -52,7 +52,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.3.0-rc.1 <0.5"
+    "dsh": ">=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5"
   },
   "keywords": [
     "dsh",
@@ -95,10 +95,10 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.1.0 <5",
-    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.5",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.5",
-    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.5",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.5"
+    "@deepseek-ai/dsh-agent": ">=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5",
+    "@deepseek-ai/dsh-session": ">=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4 || >=0.4.0-rc.1 <0.5"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "^4.2.1",
