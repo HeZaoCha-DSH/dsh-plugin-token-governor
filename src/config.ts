@@ -1,4 +1,5 @@
 import Schema from '@deepseek-ai/schemastery'
+import { compileContentGuardRules } from './content-guard-rules.js'
 
 export const EFFORT_OVERRIDES = ['inherit', 'off', 'low', 'medium', 'high'] as const
 export type EffortOverride = (typeof EFFORT_OVERRIDES)[number]
@@ -6,6 +7,43 @@ export const FULL_POWER_MODES = ['auto', 'on', 'off'] as const
 export type FullPowerMode = (typeof FULL_POWER_MODES)[number]
 export const DASHBOARD_LOCALES = ['auto', 'zh', 'en'] as const
 export type DashboardLocale = (typeof DASHBOARD_LOCALES)[number]
+
+export interface ContentGuardConfig {
+  /** Master switch for pre-flight content guard, tool redaction, stop-retry, and sanitize commands. */
+  enabled: boolean
+  /** Enable conservative built-in email and CN mobile PII redaction rules. */
+  pii: boolean
+  /** Case-sensitive literal strings that hard-block inputs, tool outputs, or outbound requests. */
+  blockPatterns: string[]
+  /** Case-sensitive literal strings redacted to `[REDACTED]` in tool outputs (blocked in user/outbound). */
+  redactPatterns: string[]
+  /** Provably finite-width regex patterns that hard-block matches. */
+  blockRegex: string[]
+  /** Provably finite-width regex patterns redacted to `[REDACTED]` in tool outputs. */
+  redactRegex: string[]
+  /** Allow explicit, user-confirmed local-only bounded bisection (zero network requests). */
+  allowLocalBisect: boolean
+}
+
+export const DEFAULT_CONTENT_GUARD_CONFIG: Readonly<ContentGuardConfig> = Object.freeze({
+  enabled: false,
+  pii: false,
+  blockPatterns: [],
+  redactPatterns: [],
+  blockRegex: [],
+  redactRegex: [],
+  allowLocalBisect: false,
+})
+
+const CONTENT_GUARD_ALLOWED_KEYS = new Set([
+  'enabled',
+  'pii',
+  'blockPatterns',
+  'redactPatterns',
+  'blockRegex',
+  'redactRegex',
+  'allowLocalBisect',
+])
 
 export interface Config {
   /** Master switch for runtime governance hooks. */
@@ -74,6 +112,8 @@ export interface Config {
   fullPowerMode: FullPowerMode
   /** Ask user permission via native option card before enabling Agent Team Mode on complex multi-module prompts. */
   autoPromptTeamMode: boolean
+  /** Optional pre-flight content safety guard, tool-output redaction, and stop-retry policy (default off). */
+  contentGuard?: ContentGuardConfig | undefined
 }
 
 export const DEFAULT_EXEMPT_TOOLS = ['todowrite', 'todoread', 'task', 'skill', 'ask_user'] as const
@@ -112,6 +152,23 @@ export const Config: Schema<Partial<Config>, Config> = Schema.object({
   dashboardPageSize: Schema.natural().min(5).max(100).default(20).description('内置 BI 看板会话列表默认每页显示条数（5–100，支持在看板内切换 10/20/50/100）。'),
   fullPowerMode: Schema.union(FULL_POWER_MODES).default('auto').description('满血模式策略：auto 根据用户提示词（如“满血模式 / 无限token / 极致质量”）或 /token-guard turbo 自动切换，on 全局启用，off 关闭自动触发。'),
   autoPromptTeamMode: Schema.boolean().default(true).description('检测到多模块并行任务且团队模式未开启时，通过原生选项卡片向用户申请开启权限（附高 Token 消耗警示）。'),
+  contentGuard: Schema.object({
+    enabled: Schema.boolean().default(false).description('启用输入前检、工具输出脱敏、敏感词拒绝止重试与 /token-guard sanitize（默认关闭）。'),
+    pii: Schema.boolean().default(false).description('启用保守内置邮箱与手机号脱敏规则（默认关闭）。'),
+    blockPatterns: Schema.array(Schema.string()).default([]).description('硬阻断字面量列表（区分大小写，不回显命中原文）。'),
+    redactPatterns: Schema.array(Schema.string()).default([]).description('工具结果脱敏字面量列表（替换为 [REDACTED]）。'),
+    blockRegex: Schema.array(Schema.string()).default([]).description('硬阻断受限有限宽度正则列表（禁止分组/断言/无界量词）。'),
+    redactRegex: Schema.array(Schema.string()).default([]).description('工具结果脱敏受限有限宽度正则列表。'),
+    allowLocalBisect: Schema.boolean().default(false).description('允许显式确认后的纯本地有界二分定位（零网络请求，默认关闭）。'),
+  }).default({
+    enabled: false,
+    pii: false,
+    blockPatterns: [],
+    redactPatterns: [],
+    blockRegex: [],
+    redactRegex: [],
+    allowLocalBisect: false,
+  }).description('上游敏感词/内容安全前置阻断、脱敏止损与历史净化策略。'),
 }) as unknown as Schema<Partial<Config>, Config>
 
 /** Fail fast at plugin mount when cross-field budget relationships are contradictory. */
@@ -140,5 +197,52 @@ export function assertValidConfig(config: Config): void {
     throw new RangeError(
       `dsh-token-governor: subagentWarnTurnSteps (${config.subagentWarnTurnSteps}) cannot exceed subagentMaxTurnSteps (${config.subagentMaxTurnSteps})`,
     )
+  }
+  if (config.contentGuard !== undefined) {
+    if (typeof config.contentGuard !== 'object' || config.contentGuard === null || Array.isArray(config.contentGuard)) {
+      throw new RangeError('dsh-token-governor: contentGuard must be an object')
+    }
+    for (const key of Object.keys(config.contentGuard)) {
+      if (!CONTENT_GUARD_ALLOWED_KEYS.has(key)) {
+        throw new RangeError(`dsh-token-governor: unknown contentGuard option "${key}"`)
+      }
+    }
+    const cg = config.contentGuard
+    for (const bKey of ['enabled', 'pii', 'allowLocalBisect'] as const) {
+      if (typeof cg[bKey] !== 'boolean') {
+        throw new RangeError(`dsh-token-governor: contentGuard.${bKey} must be a boolean`)
+      }
+    }
+    for (const aKey of ['blockPatterns', 'redactPatterns', 'blockRegex', 'redactRegex'] as const) {
+      const arr = cg[aKey]
+      if (!Array.isArray(arr) || arr.some((item) => typeof item !== 'string')) {
+        throw new RangeError(`dsh-token-governor: contentGuard.${aKey} must be a string array`)
+      }
+    }
+    if (config.enabled && cg.enabled) {
+      compileContentGuardRules(cg)
+    }
+  }
+}
+
+export function resolveContentGuardConfig(config: Config): ContentGuardConfig {
+  const cg = config.contentGuard
+  if (cg === undefined) {
+    return {
+      ...DEFAULT_CONTENT_GUARD_CONFIG,
+      blockPatterns: [],
+      redactPatterns: [],
+      blockRegex: [],
+      redactRegex: [],
+    }
+  }
+  return {
+    enabled: cg.enabled,
+    pii: cg.pii,
+    blockPatterns: [...cg.blockPatterns],
+    redactPatterns: [...cg.redactPatterns],
+    blockRegex: [...cg.blockRegex],
+    redactRegex: [...cg.redactRegex],
+    allowLocalBisect: cg.allowLocalBisect,
   }
 }

@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import semver from 'semver'
 
-const TARGET_DSH_VERSION = '0.3.0-rc.4'
+const TARGET_DSH_VERSIONS = ['0.3.0-rc.4', '0.4.0-rc.1']
 const MAX_ICON_BYTES = 32 * 1024
 
 export function validateManifest(pkg) {
@@ -36,15 +36,21 @@ export function validateManifest(pkg) {
   if (pkg?.exports?.['./locale/*.json'] !== './locale/*.json') fail('exports must expose ./locale/*.json')
 
   const dshRange = pkg?.engines?.dsh
-  if (typeof dshRange !== 'string' || !semver.satisfies(TARGET_DSH_VERSION, dshRange, { includePrerelease: true })) {
-    fail(`engines.dsh ("${String(dshRange)}") must satisfy DSH ${TARGET_DSH_VERSION}`)
+  for (const targetVer of TARGET_DSH_VERSIONS) {
+    if (typeof dshRange !== 'string' || !semver.satisfies(targetVer, dshRange, { includePrerelease: true })) {
+      fail(`engines.dsh ("${String(dshRange)}") must satisfy DSH ${targetVer}`)
+    }
   }
 
   for (const peer of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-agent', '@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-session', '@deepseek-ai/dsh-tools']) {
     const range = pkg?.peerDependencies?.[peer]
     if (typeof range !== 'string' || !range.trim()) fail(`peerDependencies must declare ${peer}`)
-    if (peer.startsWith('@deepseek-ai/dsh-') && !semver.satisfies(TARGET_DSH_VERSION, range, { includePrerelease: true })) {
-      fail(`peerDependencies["${peer}"] ("${range}") must satisfy ${TARGET_DSH_VERSION}`)
+    if (peer.startsWith('@deepseek-ai/dsh-')) {
+      for (const targetVer of TARGET_DSH_VERSIONS) {
+        if (!semver.satisfies(targetVer, range, { includePrerelease: true })) {
+          fail(`peerDependencies["${peer}"] ("${range}") must satisfy ${targetVer}`)
+        }
+      }
     }
     if (pkg?.dependencies?.[peer] !== undefined) fail(`${peer} must be a peerDependency, not a runtime dependency`)
   }

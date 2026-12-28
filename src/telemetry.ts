@@ -1,5 +1,43 @@
 export type CacheDropCause = 'none' | 'system-prompt-mutated' | 'compaction' | 'prefix-miss'
 
+export interface ContentGuardStats {
+  blockedInputs: number
+  redactedResults: number
+  blockedResults: number
+  blockedRequests: number
+  upstreamRefusals: number
+  retriesStopped: number
+  sanitizedNodes: number
+  incompleteScans: number
+}
+
+export function createEmptyContentGuardStats(): ContentGuardStats {
+  return {
+    blockedInputs: 0,
+    redactedResults: 0,
+    blockedResults: 0,
+    blockedRequests: 0,
+    upstreamRefusals: 0,
+    retriesStopped: 0,
+    sanitizedNodes: 0,
+    incompleteScans: 0,
+  }
+}
+
+export function hasAnyContentGuardCount(cg: ContentGuardStats | undefined): boolean {
+  if (cg === undefined) return false
+  return (
+    cg.blockedInputs > 0 ||
+    cg.redactedResults > 0 ||
+    cg.blockedResults > 0 ||
+    cg.blockedRequests > 0 ||
+    cg.upstreamRefusals > 0 ||
+    cg.retriesStopped > 0 ||
+    cg.sanitizedNodes > 0 ||
+    cg.incompleteScans > 0
+  )
+}
+
 /** Conservative average chars-per-token divisor for mixed code/JSON/CJK tool outputs. */
 export const CHARS_PER_TOKEN_ESTIMATE = 3.2
 
@@ -46,6 +84,7 @@ export interface SessionStats {
   adaptiveRelaxations: number
   imagesOffloaded: number
   llmRetries: number
+  contentGuard?: ContentGuardStats | undefined
 }
 
 export interface UsageLike {
@@ -160,7 +199,10 @@ export class TelemetryLedger {
   }
 
   snapshotAll(): SessionStats[] {
-    return Array.from(this.entries.values(), (s) => ({ ...s }))
+    return Array.from(this.entries.values(), (s) => ({
+      ...s,
+      ...(s.contentGuard === undefined ? {} : { contentGuard: { ...s.contentGuard } }),
+    }))
   }
 
   reset(sessionId: string): SessionStats {
@@ -247,6 +289,14 @@ export class TelemetryLedger {
     s.updatedAt = Date.now()
   }
 
+  recordContentGuard(sessionId: string, field: keyof ContentGuardStats, delta = 1): void {
+    const s = this.getOrCreate(sessionId)
+    s.contentGuard ??= createEmptyContentGuardStats()
+    const safeDelta = Number.isSafeInteger(delta) && delta > 0 ? delta : 0
+    if (safeDelta > 0) s.contentGuard[field] += safeDelta
+    s.updatedAt = Date.now()
+  }
+
   recordAssistantUsage(
     sessionId: string,
     turn: number | undefined,
@@ -328,7 +378,7 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
   const ceilingLabel = ceiling > 0 ? `${ceiling.toLocaleString('en-US')} tok` : 'disabled'
   const reReadRate =
     stats.spilledResults > 0 ? `${((stats.spillReReads / stats.spilledResults) * 100).toFixed(1)}%` : '0.0%'
-  return [
+  const lines = [
     `[dsh-token-governor] Session ${sanitizeDisplayId(stats.sessionId)}`,
     `- Pressure       : ${surface.toLocaleString('en-US')} tok / ceiling ${ceilingLabel} (peak prompt ${stats.peakPromptTokens.toLocaleString('en-US')} tok)`,
     `- Calls          : ${stats.steps} steps (current turn #${stats.currentTurn}: ${stats.currentTurnSteps} steps)`,
@@ -336,5 +386,12 @@ export function formatStatusReport(stats: SessionStats, ceiling: number, current
     `- KV Cache Health: ${stats.cacheDrops} drop(s) (${stats.cacheDropTokensLost.toLocaleString('en-US')} cached tok lost, last cause: ${stats.lastCacheDropCause}), system prompt writes: ${stats.sysPromptCount}`,
     `- Savings        : ~${stats.compoundedTokensSaved.toLocaleString('en-US')} compounded tok saved | ${stats.slicedResults} oversized result(s) sliced (${stats.spilledResults} spilled, ${stats.charsSavedInline.toLocaleString('en-US')} inline chars) | ${stats.proactivePrunes} prune pass(es) (${stats.charsSavedPrune.toLocaleString('en-US')} chars) | ${stats.proactiveCompactions} compaction(s) (${stats.tokensCompacted.toLocaleString('en-US')} tok) | ${stats.effortAdjustments} reasoning cap(s)`,
     `- Quality Health : ${stats.spillReReads}/${stats.spilledResults} spill re-read(s) (${reReadRate}) | ${stats.adaptiveRelaxations} adaptive threshold relaxation(s)`,
-  ].join('\n')
+  ]
+  if (stats.contentGuard !== undefined) {
+    const g = stats.contentGuard
+    lines.push(
+      `- Content Guard  : inBlock=${g.blockedInputs} toolRedact=${g.redactedResults} toolBlock=${g.blockedResults} streamBlock=${g.blockedRequests} upstreamRefusal=${g.upstreamRefusals} stopRetry=${g.retriesStopped} sanitized=${g.sanitizedNodes} incomplete=${g.incompleteScans}`,
+    )
+  }
+  return lines.join('\n')
 }
