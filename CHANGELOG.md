@@ -5,6 +5,11 @@ All notable changes to `dsh-token-governor` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-28
+
+### Fixed
+- **Content-Guard Linear-Time Regex Prefiltering (ARM64 CI Performance Fix)**: Added mandatory literal anchor prefilters (`sk-`, `AKIA`, `gh`, `Bearer `, `@`, `1`) and bounded `[at-64, at+146]` local windows around `@` for the built-in PII email matcher in `src/content-guard-rules.ts`, eliminating NFA backtracking on long alphanumeric runs that tripped the 100 ms scan budget on `ci-arm64-node24` (`cnb-ka0-1katopp30-002`).
+
 ## [1.10.0] - 2026-12-28
 
 ### Added

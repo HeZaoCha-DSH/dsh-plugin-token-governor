@@ -179,6 +179,8 @@ describe('content-guard-rules: bounded regex, windowing, and redaction', () => {
     const rules = makeRules({ pii: true, blockRegex: ['BLK-[0-9]{4}'], redactRegex: ['RED-[0-9]{4}'] })
     const s64 = 'a'.repeat(65_536 - 20) + SYNTH_REDACT
     const s256 = 'a'.repeat(262_144 - 20) + SYNTH_REDACT
+    const s256At = 'a'.repeat(262_144 - 16) + 'u@example.com'
+    const s64AtSpam = '@'.repeat(65_536)
     const measureP95 = (text: string): number => {
       for (let i = 0; i < 5; i += 1) scanText(rules, text)
       const times: number[] = []
@@ -193,6 +195,10 @@ describe('content-guard-rules: bounded regex, windowing, and redaction', () => {
     }
     expect(measureP95(s64)).toBeLessThan(100)
     expect(measureP95(s256)).toBeLessThan(150)
+    expect(measureP95(s256At)).toBeLessThan(150)
+    expect(measureP95(s64AtSpam)).toBeLessThan(100)
+    const emailHit = scanText(rules, s256At)
+    expect(emailHit.ok && emailHit.action === 'redact' && emailHit.matches.some((m) => m.category === 'pii')).toBe(true)
   })
 })
 

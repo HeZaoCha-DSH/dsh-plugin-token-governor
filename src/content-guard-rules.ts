@@ -38,6 +38,9 @@ export interface CompiledRegexRule {
   readonly maxWidth: number
   readonly requireNonDigitBoundary: boolean
   readonly regex: RegExp
+  readonly anchor?: string | undefined
+  readonly anchorBefore?: number | undefined
+  readonly anchorAfter?: number | undefined
 }
 
 export interface CompiledGuardRules {
@@ -93,16 +96,29 @@ export function createScanBudget(signal?: AbortSignal, nowMs = Date.now()): Scan
   }
 }
 
-const BUILTIN_CREDENTIAL_PATTERNS: readonly string[] = [
-  'sk-[A-Za-z0-9_-]{20,128}',
-  'AKIA[0-9A-Z]{16}',
-  'gh[posr]_[A-Za-z0-9]{20,100}',
-  'Bearer [A-Za-z0-9._-]{20,160}',
+const BUILTIN_CREDENTIAL_SPECS: readonly { pattern: string; anchor: string }[] = [
+  { pattern: 'sk-[A-Za-z0-9_-]{20,128}', anchor: 'sk-' },
+  { pattern: 'AKIA[0-9A-Z]{16}', anchor: 'AKIA' },
+  { pattern: 'gh[posr]_[A-Za-z0-9]{20,100}', anchor: 'gh' },
+  { pattern: 'Bearer [A-Za-z0-9._-]{20,160}', anchor: 'Bearer ' },
 ]
 
-const BUILTIN_PII_SPECS: readonly { pattern: string; nonDigitBoundary: boolean }[] = [
-  { pattern: '[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,120}\\.[A-Za-z]{2,24}', nonDigitBoundary: false },
-  { pattern: '1[3-9][0-9]{9}', nonDigitBoundary: true },
+const BUILTIN_PII_SPECS: readonly {
+  pattern: string
+  nonDigitBoundary: boolean
+  anchor: string
+  anchorBefore?: number
+  anchorAfter?: number
+}[] = [
+  {
+    pattern: '[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,120}\\.[A-Za-z]{2,24}',
+    nonDigitBoundary: false,
+    anchor: '@',
+    // Exact upper bounds from pattern: 64 before '@', then '@'(1) + domain(120) + '.'(1) + tld(24) = 146.
+    anchorBefore: 64,
+    anchorAfter: 146,
+  },
+  { pattern: '1[3-9][0-9]{9}', nonDigitBoundary: true, anchor: '1' },
 ]
 
 const SAFE_ESCAPES = new Set(['d', 'w', 's', '\\', '.', '-', '+', '*', '?', '[', ']', '(', ')', '/', '_', ':', '@'])
@@ -213,6 +229,9 @@ function compileRegexEntry(
   action: GuardAction,
   pattern: string,
   requireNonDigitBoundary: boolean,
+  anchor?: string,
+  anchorBefore?: number,
+  anchorAfter?: number,
 ): CompiledRegexRule {
   const checked = validateAndMeasureBoundedRegex(pattern)
   if (!checked.ok) {
@@ -224,19 +243,30 @@ function compileRegexEntry(
   } catch {
     throw new RangeError(`dsh-token-governor: contentGuard regex ${id} failed to compile`)
   }
-  return { id, category, action, pattern, maxWidth: checked.maxWidth, requireNonDigitBoundary, regex }
+  return { id, category, action, pattern, maxWidth: checked.maxWidth, requireNonDigitBoundary, regex, anchor, anchorBefore, anchorAfter }
 }
 
 export function compileContentGuardRules(input: ContentGuardRuleInput): CompiledGuardRules {
   const literals: CompiledLiteralRule[] = []
   const regexes: CompiledRegexRule[] = []
 
-  BUILTIN_CREDENTIAL_PATTERNS.forEach((pat, idx) => {
-    regexes.push(compileRegexEntry(`builtin-cred-${idx + 1}`, 'credential', 'redact', pat, false))
+  BUILTIN_CREDENTIAL_SPECS.forEach((spec, idx) => {
+    regexes.push(compileRegexEntry(`builtin-cred-${idx + 1}`, 'credential', 'redact', spec.pattern, false, spec.anchor))
   })
   if (input.pii) {
     BUILTIN_PII_SPECS.forEach((spec, idx) => {
-      regexes.push(compileRegexEntry(`builtin-pii-${idx + 1}`, 'pii', 'redact', spec.pattern, spec.nonDigitBoundary))
+      regexes.push(
+        compileRegexEntry(
+          `builtin-pii-${idx + 1}`,
+          'pii',
+          'redact',
+          spec.pattern,
+          spec.nonDigitBoundary,
+          spec.anchor,
+          spec.anchorBefore,
+          spec.anchorAfter,
+        ),
+      )
     })
   }
 
@@ -375,28 +405,55 @@ export function scanText(
 
     for (const rule of rules.regexes) {
       if (Date.now() > budget.deadlineMs) return { ok: false, reason: 'timeout', scannedUnits: text.length }
+      // Fast substring prefilter avoids NFA backtracking when the required literal anchor is absent.
+      if (rule.anchor !== undefined && !slice.includes(rule.anchor)) continue
+
+      const ranges: Array<[number, number]> = []
+      if (rule.anchor !== undefined && rule.anchorBefore !== undefined && rule.anchorAfter !== undefined) {
+        let fromAt = 0
+        while (fromAt < slice.length) {
+          const at = slice.indexOf(rule.anchor, fromAt)
+          if (at < 0) break
+          const s = Math.max(0, at - rule.anchorBefore)
+          const e = Math.min(slice.length, at + rule.anchorAfter)
+          const prev = ranges[ranges.length - 1]
+          if (prev !== undefined && s <= prev[1]) {
+            if (e > prev[1]) prev[1] = e
+          } else {
+            ranges.push([s, e])
+          }
+          fromAt = at + 1
+        }
+      } else {
+        ranges.push([0, slice.length])
+      }
+
       const re = rule.regex
-      re.lastIndex = 0
-      let m: RegExpExecArray | null
-      while ((m = re.exec(slice)) !== null) {
-        const len = m[0].length
-        if (len === 0) {
-          re.lastIndex += 1
-          continue
-        }
-        const offset = winStart + m.index
-        if (rule.requireNonDigitBoundary) {
-          const prevDigit = offset > 0 && isDigitCode(text.charCodeAt(offset - 1))
-          const nextIdx = offset + len
-          const nextDigit = nextIdx < text.length && isDigitCode(text.charCodeAt(nextIdx))
-          if (prevDigit || nextDigit) continue
-        }
-        const key = `${rule.id}:${offset}:${len}`
-        if (!seen.has(key)) {
-          if (budget.remainingSpans <= 0) return { ok: false, reason: 'span-limit', scannedUnits: text.length }
-          seen.add(key)
-          budget.remainingSpans -= 1
-          matches.push({ ruleId: rule.id, category: rule.category, action: rule.action, offset, length: len })
+      for (const [subStart, subEnd] of ranges) {
+        if (Date.now() > budget.deadlineMs) return { ok: false, reason: 'timeout', scannedUnits: text.length }
+        const sub = subStart === 0 && subEnd === slice.length ? slice : slice.slice(subStart, subEnd)
+        re.lastIndex = 0
+        let m: RegExpExecArray | null
+        while ((m = re.exec(sub)) !== null) {
+          const len = m[0].length
+          if (len === 0) {
+            re.lastIndex += 1
+            continue
+          }
+          const offset = winStart + subStart + m.index
+          if (rule.requireNonDigitBoundary) {
+            const prevDigit = offset > 0 && isDigitCode(text.charCodeAt(offset - 1))
+            const nextIdx = offset + len
+            const nextDigit = nextIdx < text.length && isDigitCode(text.charCodeAt(nextIdx))
+            if (prevDigit || nextDigit) continue
+          }
+          const key = `${rule.id}:${offset}:${len}`
+          if (!seen.has(key)) {
+            if (budget.remainingSpans <= 0) return { ok: false, reason: 'span-limit', scannedUnits: text.length }
+            seen.add(key)
+            budget.remainingSpans -= 1
+            matches.push({ ruleId: rule.id, category: rule.category, action: rule.action, offset, length: len })
+          }
         }
       }
     }
