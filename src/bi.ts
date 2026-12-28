@@ -23,7 +23,13 @@ import {
   type LedgerRecord,
 } from './ledger-store.js'
 import { sliceHeadCodePoints } from './slicer.js'
-import { CHARS_PER_TOKEN_ESTIMATE, type SessionStats } from './telemetry.js'
+import {
+  CHARS_PER_TOKEN_ESTIMATE,
+  createEmptyContentGuardStats,
+  hasAnyContentGuardCount,
+  type ContentGuardStats,
+  type SessionStats,
+} from './telemetry.js'
 
 const MAX_SCAN_DEPTH = 4
 const SCAN_CONCURRENCY = 8
@@ -157,6 +163,7 @@ export interface BiReport {
   readonly savingsBreakdown: SavingsBreakdown
   readonly daily: readonly DailyPoint[]
   readonly topSessions: readonly BiSessionRow[]
+  readonly contentGuard?: ContentGuardStats | undefined
 }
 
 export interface BuildBiReportOptions {
@@ -169,6 +176,8 @@ export interface BuildBiReportOptions {
   pricing?: Partial<PricingConfig> | undefined
   maxFiles?: number | undefined
   zstdLimits?: ZstdSafetyLimits | undefined
+  redactSessionTitles?: boolean | undefined
+  includeContentGuard?: boolean | undefined
 }
 
 export interface RenderBiHtmlOptions {
@@ -339,20 +348,35 @@ async function readProjCacheTitle(
 async function enrichSessionTitles(
   rows: readonly BiSessionRow[],
   projCacheDir: string | null,
+  redactAll: boolean,
+  guardedIds: ReadonlySet<string>,
 ): Promise<BiSessionRow[]> {
   if (projCacheDir === null || projCacheDir.length === 0 || rows.length === 0) {
-    return rows.map((r) => ({ ...r, sessionTitle: r.sessionTitle || fallbackSessionTitle(r.sessionId, r.workspace) }))
+    return rows.map((r) => ({
+      ...r,
+      sessionTitle:
+        redactAll || guardedIds.has(r.sessionId)
+          ? fallbackSessionTitle(r.sessionId, r.workspace)
+          : r.sessionTitle || fallbackSessionTitle(r.sessionId, r.workspace),
+    }))
   }
   const out: BiSessionRow[] = []
   const BATCH = 16
   for (let i = 0; i < rows.length; i += BATCH) {
     const chunk = rows.slice(i, i + BATCH)
     const titles = await Promise.all(
-      chunk.map((r) => readProjCacheTitle(r.sessionId, r.isSubagent, projCacheDir)),
+      chunk.map((r) =>
+        redactAll || guardedIds.has(r.sessionId)
+          ? Promise.resolve('')
+          : readProjCacheTitle(r.sessionId, r.isSubagent, projCacheDir),
+      ),
     )
     for (let j = 0; j < chunk.length; j += 1) {
       const row = chunk[j]!
-      const resolved = titles[j] || row.sessionTitle || fallbackSessionTitle(row.sessionId, row.workspace)
+      const mustRedact = redactAll || guardedIds.has(row.sessionId)
+      const resolved = mustRedact
+        ? fallbackSessionTitle(row.sessionId, row.workspace)
+        : titles[j] || row.sessionTitle || fallbackSessionTitle(row.sessionId, row.workspace)
       out.push({ ...row, sessionTitle: resolved })
     }
   }
@@ -674,12 +698,37 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
   const ledgerMap = new Map<string, LedgerRecord>(persistedMap)
   if (options.liveSnapshots !== undefined) {
     for (const s of options.liveSnapshots) {
-      if (s.steps === 0 && s.slicedResults === 0 && s.proactiveCompactions === 0 && s.effortAdjustments === 0) continue
+      if (
+        s.steps === 0 &&
+        s.slicedResults === 0 &&
+        s.proactiveCompactions === 0 &&
+        s.effortAdjustments === 0 &&
+        !hasAnyContentGuardCount(s.contentGuard)
+      ) {
+        continue
+      }
       const rec = toLedgerRecord(s)
       const prev = ledgerMap.get(rec.sessionId)
       if (prev === undefined || rec.updatedAt >= prev.updatedAt || rec.steps >= prev.steps) {
         ledgerMap.set(rec.sessionId, rec)
       }
+    }
+  }
+
+  const contentGuardTotals = createEmptyContentGuardStats()
+  const guardedIds = new Set<string>()
+  for (const rec of ledgerMap.values()) {
+    const cg = rec.contentGuard
+    if (cg !== undefined) {
+      if (hasAnyContentGuardCount(cg)) guardedIds.add(rec.sessionId)
+      contentGuardTotals.blockedInputs += cg.blockedInputs
+      contentGuardTotals.redactedResults += cg.redactedResults
+      contentGuardTotals.blockedResults += cg.blockedResults
+      contentGuardTotals.blockedRequests += cg.blockedRequests
+      contentGuardTotals.upstreamRefusals += cg.upstreamRefusals
+      contentGuardTotals.retriesStopped += cg.retriesStopped
+      contentGuardTotals.sanitizedNodes += cg.sanitizedNodes
+      contentGuardTotals.incompleteScans += cg.incompleteScans
     }
   }
 
@@ -880,7 +929,12 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
     a.governed !== b.governed ? (a.governed ? -1 : 1) : b.totalTokens - a.totalTokens,
   )
   const projCacheDir = options.projCacheDir === undefined ? resolveDefaultProjCacheDir() : options.projCacheDir
-  const topSessions = await enrichSessionTitles(rawTopSessions, projCacheDir)
+  const topSessions = await enrichSessionTitles(
+    rawTopSessions,
+    projCacheDir,
+    options.redactSessionTitles === true,
+    guardedIds,
+  )
 
   return {
     generatedAt: new Date().toISOString(),
@@ -896,6 +950,9 @@ export async function buildBiReport(options: BuildBiReportOptions = {}): Promise
     savingsBreakdown,
     daily,
     topSessions,
+    ...(options.includeContentGuard === true || hasAnyContentGuardCount(contentGuardTotals)
+      ? { contentGuard: contentGuardTotals }
+      : {}),
   }
 }
 
@@ -1242,6 +1299,11 @@ tbody tr:hover{background:rgba(148,163,184,.06)}
     <span><span data-i18n="healthDays">Active Days</span>: <strong>${report.daily.length}</strong></span>
     <span class="health-sep">|</span>
     <span><span data-i18n="healthTotalTok">Total Tokens</span>: <strong>${escapeHtml(fmtCompact(report.overall.totalTokens))}</strong></span>
+    ${
+      report.contentGuard !== undefined
+        ? `<span class="health-sep">|</span><span>Content Guard: <strong>${report.contentGuard.blockedInputs + report.contentGuard.blockedRequests}</strong> blocked · <strong>${report.contentGuard.redactedResults}</strong> redacted · <strong>${report.contentGuard.retriesStopped}</strong> stop-retry · <strong>${report.contentGuard.sanitizedNodes}</strong> sanitized</span>`
+        : ''
+    }
   </section>
 
   <section class="grid-2">

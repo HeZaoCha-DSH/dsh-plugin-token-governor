@@ -9,7 +9,33 @@ import type { MessageId, ReasoningEffortId, UserMessage } from '@deepseek-ai/dsh
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { PostToolDecision, PreToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { buildBiReport, renderBiCsv, renderBiHtml, type PricingConfig } from './bi.js'
-import { type Config, assertValidConfig, type EffortOverride } from './config.js'
+import { type Config, assertValidConfig, resolveContentGuardConfig, type EffortOverride } from './config.js'
+import {
+  buildSafeSummary,
+  classifyModelFailure,
+  createLocalRefusedFinishChunk,
+  guardInputMessages,
+  guardToolResult,
+  GuardSummaryStore,
+  isSafeProviderRequestId,
+  LOCAL_INPUT_REJECT_MESSAGE,
+  LOCAL_STREAM_BLOCK_MESSAGE,
+  scanOutboundRequest,
+  type MinimalFailureLike,
+} from './content-guard.js'
+import {
+  compileContentGuardRules,
+  createScanBudget,
+  describeCompiledRules,
+  scanText,
+} from './content-guard-rules.js'
+import {
+  applySanitizeSelection,
+  listSanitizeCandidates,
+  MAX_SANITIZE_CANDIDATES,
+  runLocalBisect,
+  type SanitizePreview,
+} from './session-sanitizer.js'
 import {
   effectiveBudgets,
   governPreStepCompaction,
@@ -612,6 +638,57 @@ export function apply(ctx: Context, config: Config): void {
   assertValidConfig(config)
 
   const ledger = new TelemetryLedger(config.maxTrackedSessions)
+  const cgConfig = resolveContentGuardConfig(config)
+  const guardActive = config.enabled && cgConfig.enabled
+  const compiledGuard = guardActive ? compileContentGuardRules(cgConfig) : undefined
+  const guardConfigGen = 1
+  const guardSummaries = new GuardSummaryStore(config.maxTrackedSessions)
+  const sanitizePreviews = new Map<string, SanitizePreview>()
+  const handledRefusalAttempts = new Set<string>()
+  const guardRuntimeState = {
+    requestErrorObserved: false,
+    retryOrderVerified: false,
+    replaceVerified: false,
+    lastErrorCode: null as string | null,
+  }
+  let reportEpoch = 0
+  let cachedReport: { report: Awaited<ReturnType<typeof buildBiReport>>; expiresAt: number } | undefined
+  let inFlightReport: Promise<Awaited<ReturnType<typeof buildBiReport>>> | undefined
+
+  const invalidateReportCache = (): void => {
+    reportEpoch += 1
+    cachedReport = undefined
+  }
+
+  const formatSafeRouteErr = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err)
+    if (compiledGuard === undefined) return raw
+    const scan = scanText(compiledGuard, raw, createScanBudget())
+    return scan.ok && scan.action === 'allow' ? raw : '[redacted-error]'
+  }
+
+  const recordGuardEvent = (
+    sessionId: string,
+    field: 'blockedInputs' | 'redactedResults' | 'blockedResults' | 'blockedRequests' | 'upstreamRefusals' | 'retriesStopped' | 'sanitizedNodes' | 'incompleteScans',
+    delta = 1,
+    summary?: ReturnType<typeof buildSafeSummary>,
+  ): void => {
+    ledger.recordContentGuard(sessionId, field, delta)
+    if (summary !== undefined) guardSummaries.record(sessionId, summary)
+    const snap = ledger.peek(sessionId)
+    if (snap !== undefined) ledgerStore?.enqueue(snap)
+    invalidateReportCache()
+  }
+
+  const saveSanitizePreview = (sessionId: string, preview: SanitizePreview): void => {
+    sanitizePreviews.delete(sessionId)
+    if (sanitizePreviews.size >= config.maxTrackedSessions) {
+      const oldest = sanitizePreviews.keys().next().value
+      if (oldest !== undefined) sanitizePreviews.delete(oldest)
+    }
+    sanitizePreviews.set(sessionId, preview)
+  }
+
   const resolvedLedgerPath = resolveConfiguredLedgerPath(config.ledgerPath)
   const ledgerStore =
     resolvedLedgerPath !== null
@@ -919,17 +996,18 @@ export function apply(ctx: Context, config: Config): void {
     return next()
   })
 
-  // 2. Real-time oversized tool-result slicing, read dedup & spill (tools/post-execute)
+  // 2. Real-time content safety redaction/blocking BEFORE dedup, slicing, or spillStore (tools/post-execute)
   ctx.on(
     'tools/post-execute',
     async (exec: ToolExecution, result: Readonly<ToolExecutionResult>, next: () => Promise<PostToolDecision>) => {
-      const decision = await next()
+      let decision = await next()
       if (!config.enabled) return decision
       detectSpillReRead(exec)
       if (WRITE_MUTATION_TOOLS.has(exec.name)) {
         invalidateReadCacheForWrite(exec)
       }
       const session = exec.agent?.session
+      const sessionId = session?.id
       if (session !== undefined) {
         let exp = explorationState.get(session)
         if (exp === undefined) {
@@ -956,6 +1034,51 @@ export function apply(ctx: Context, config: Config): void {
           consecutiveToolFailures.delete(session)
         }
       }
+
+      // Guard tool outputs before exempt/child/dedup/slice/spillStore early exits so raw text never leaks to disk.
+      let skipDedupForRedaction = false
+      if (compiledGuard !== undefined) {
+        const guarded = guardToolResult(compiledGuard, exec, result, decision)
+        if (guarded.kind === 'incomplete') {
+          if (sessionId !== undefined) {
+            recordGuardEvent(
+              sessionId,
+              'incompleteScans',
+              1,
+              buildSafeSummary('tool', 'incomplete', guarded.matches, guarded.failureReason),
+            )
+            recordGuardEvent(sessionId, 'blockedResults', 1)
+          }
+          guardRuntimeState.lastErrorCode = guarded.failureReason ?? 'scan-incomplete'
+          logWarn(ctx, `dsh-token-governor: blocked tool result due to incomplete safety scan (${guarded.failureReason ?? 'unknown'})`)
+          return guarded.decision
+        }
+        if (guarded.kind === 'block') {
+          if (sessionId !== undefined) {
+            recordGuardEvent(
+              sessionId,
+              'blockedResults',
+              1,
+              buildSafeSummary('tool', 'block', guarded.matches),
+            )
+          }
+          logWarn(ctx, `dsh-token-governor: blocked tool result matching content guard policy`)
+          return guarded.decision
+        }
+        if (guarded.kind === 'redact') {
+          skipDedupForRedaction = true
+          decision = guarded.decision
+          if (sessionId !== undefined) {
+            recordGuardEvent(
+              sessionId,
+              'redactedResults',
+              1,
+              buildSafeSummary('tool', 'redact', guarded.matches),
+            )
+          }
+        }
+      }
+
       if (exec.parent !== undefined || exemptSet.has(exec.name)) {
         return decision
       }
@@ -964,12 +1087,11 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const sourceBlocks = decision.content ?? result.content
-      const sessionId = session?.id
       const coopStride = config.cooperateWithTokenStride && detectCompanionPlugins().tokenStride
       const fullPower = session !== undefined ? isFullPowerActive(session) : false
 
-      // 2a. Same-session identical `read` deduplication (deferred automatically when dsh-token-stride or Full-Power is active).
-      if (exec.name === 'read' && config.deduplicateReads && !coopStride && !fullPower && session !== undefined) {
+      // 2a. Same-session identical `read` deduplication (deferred automatically when redacted, dsh-token-stride, or Full-Power).
+      if (exec.name === 'read' && config.deduplicateReads && !skipDedupForRedaction && !coopStride && !fullPower && session !== undefined) {
         let joinedText = ''
         let textOnly = true
         for (const b of sourceBlocks) {
@@ -1052,7 +1174,7 @@ export function apply(ctx: Context, config: Config): void {
       } catch (err) {
         logWarn(
           ctx,
-          `dsh-token-governor: sliceToolResultContent failed for ${exec.name}: ${err instanceof Error ? err.message : String(err)}`,
+          `dsh-token-governor: sliceToolResultContent failed for ${exec.name}: ${err instanceof Error ? err.name : 'error'}`,
         )
         return decision
       }
@@ -1067,8 +1189,34 @@ export function apply(ctx: Context, config: Config): void {
       next: () => Promise<PreStepDecision>,
     ): Promise<PreStepDecision> => {
       observeScopedServices(payload.agent)
+      if (compiledGuard !== undefined && !payload.signal.aborted) {
+        const preCheck = guardInputMessages(compiledGuard, payload.messages, payload.signal)
+        if (!preCheck.ok || preCheck.action !== 'allow') {
+          const sid = payload.agent.session.id
+          if (!preCheck.ok) {
+            recordGuardEvent(sid, 'incompleteScans', 1, buildSafeSummary('input', 'incomplete', preCheck.matches, preCheck.failureReason))
+            guardRuntimeState.lastErrorCode = preCheck.failureReason ?? 'scan-incomplete'
+          }
+          recordGuardEvent(sid, 'blockedInputs', 1, preCheck.ok ? buildSafeSummary('input', 'block', preCheck.matches) : undefined)
+          logWarn(ctx, LOCAL_INPUT_REJECT_MESSAGE)
+          return { kind: 'reject' }
+        }
+      }
       const decision = await next()
       if (!config.enabled || decision.kind === 'reject' || payload.signal.aborted) return decision
+      if (compiledGuard !== undefined) {
+        const postCheck = guardInputMessages(compiledGuard, decision.messages, payload.signal)
+        if (!postCheck.ok || postCheck.action !== 'allow') {
+          const sid = payload.agent.session.id
+          if (!postCheck.ok) {
+            recordGuardEvent(sid, 'incompleteScans', 1, buildSafeSummary('input', 'incomplete', postCheck.matches, postCheck.failureReason))
+            guardRuntimeState.lastErrorCode = postCheck.failureReason ?? 'scan-incomplete'
+          }
+          recordGuardEvent(sid, 'blockedInputs', 1, postCheck.ok ? buildSafeSummary('input', 'block', postCheck.matches) : undefined)
+          logWarn(ctx, LOCAL_INPUT_REJECT_MESSAGE)
+          return { kind: 'reject' }
+        }
+      }
 
       const { agent, turn, step, signal } = payload
       sessionAgents.set(agent.session, agent)
@@ -1241,15 +1389,137 @@ export function apply(ctx: Context, config: Config): void {
         extraNotices.push(createToolFailureNudge(failState.tool, failState.count))
       }
       if (extraNotices.length > 0) {
+        const finalMessages = [...decision.messages, ...extraNotices]
+        if (compiledGuard !== undefined) {
+          const noticeCheck = guardInputMessages(compiledGuard, extraNotices, signal)
+          if (!noticeCheck.ok || noticeCheck.action !== 'allow') {
+            recordGuardEvent(agent.session.id, 'blockedInputs', 1, buildSafeSummary('input', noticeCheck.ok ? 'block' : 'incomplete', noticeCheck.matches, noticeCheck.failureReason))
+            logWarn(ctx, LOCAL_INPUT_REJECT_MESSAGE)
+            return { kind: 'reject' }
+          }
+        }
         return {
           ...decision,
-          messages: [...decision.messages, ...extraNotices],
+          messages: finalMessages,
         }
       }
 
       return decision
     },
   )
+
+  // 3b. Read-only outbound stream guard (never mutates deep-frozen GenerateOptions) & dual 0.3/0.4 stop-retry hooks
+  if (compiledGuard !== undefined) {
+    ctx.on(
+      'llm/stream',
+      async function* (genOptions: { sessionId?: string; signal?: AbortSignal }, next: () => AsyncIterable<unknown>) {
+        const check = scanOutboundRequest(compiledGuard, genOptions, genOptions?.signal)
+        if (!check.ok || check.action !== 'allow') {
+          const sid = typeof genOptions?.sessionId === 'string' && genOptions.sessionId.length > 0 ? genOptions.sessionId : undefined
+          if (sid !== undefined) {
+            if (!check.ok) {
+              recordGuardEvent(sid, 'incompleteScans', 1, buildSafeSummary('stream', 'incomplete', check.matches, check.failureReason))
+              guardRuntimeState.lastErrorCode = check.failureReason ?? 'scan-incomplete'
+            }
+            recordGuardEvent(sid, 'blockedRequests', 1, check.ok ? buildSafeSummary('stream', 'block', check.matches) : undefined)
+          }
+          logWarn(ctx, `dsh-token-governor: outbound stream blocked locally (${check.ok ? 'policy-hit' : check.failureReason ?? 'incomplete'})`)
+          yield createLocalRefusedFinishChunk()
+          return
+        }
+        for await (const chunk of next()) {
+          yield chunk
+        }
+      } as never,
+      { global: true },
+    )
+
+    const handleFailureDecision = async <T>(
+      agent: Agent | undefined,
+      turn: number,
+      step: number,
+      attemptKey: string,
+      failure: MinimalFailureLike | undefined,
+      signal: AbortSignal | undefined,
+      next: () => Promise<T>,
+    ): Promise<T | undefined> => {
+      guardRuntimeState.requestErrorObserved = true
+      const classification = classifyModelFailure(failure, signal)
+      if (classification.action !== 'stop') {
+        return next()
+      }
+      const sid = agent?.session?.id
+      const isLocalBlock = failure?.message === LOCAL_STREAM_BLOCK_MESSAGE
+      if (handledRefusalAttempts.size >= 256) {
+        const oldest = handledRefusalAttempts.keys().next().value
+        if (oldest !== undefined) handledRefusalAttempts.delete(oldest)
+      }
+      const firstSeen = !handledRefusalAttempts.has(attemptKey)
+      handledRefusalAttempts.add(attemptKey)
+      if (firstSeen && sid !== undefined) {
+        if (!isLocalBlock) {
+          recordGuardEvent(sid, 'upstreamRefusals', 1, buildSafeSummary('upstream', 'stop-retry', [], classification.kind))
+        }
+        recordGuardEvent(sid, 'retriesStopped', 1)
+      }
+      const safeReqId = isSafeProviderRequestId(failure?.requestId) ?? 'unknown'
+      logWarn(
+        ctx,
+        `dsh-token-governor: stopped retry after content refusal (kind=${classification.kind}, turn=${turn}, step=${step}, providerRequestId=${safeReqId})`,
+      )
+      return undefined
+    }
+
+    // DSH 0.3.x hook
+    ctx.on(
+      'agent/request-error',
+      async (
+        payload: { agent: Agent; turn: number; step: number; failure: MinimalFailureLike; signal: AbortSignal },
+        next: () => Promise<{ kind: 'retry' } | undefined>,
+      ) => {
+        const key = `${payload.agent.session.id}:${payload.turn}:${payload.step}:${isSafeProviderRequestId(payload.failure?.requestId) ?? 'none'}`
+        return handleFailureDecision(payload.agent, payload.turn, payload.step, key, payload.failure, payload.signal, next)
+      },
+      { global: true },
+    )
+
+    // DSH 0.4.x hook (replaces agent/request-error with agent/request-finish carrying FinishReason)
+    ;(
+      ctx.on as unknown as (
+        event: string,
+        listener: (
+          payload: {
+            agent: Agent
+            turn: number
+            step: number
+            attemptId?: string
+            reason?: { kind?: string; failure?: MinimalFailureLike }
+            signal: AbortSignal
+          },
+          next: () => Promise<unknown>,
+        ) => Promise<unknown>,
+        opts?: { global?: boolean },
+      ) => () => void
+    )(
+      'agent/request-finish',
+      async (payload, next) => {
+        if (payload?.reason?.kind !== 'error' && payload?.reason?.kind !== 'aborted') {
+          return next()
+        }
+        const key = `${payload.agent.session.id}:${payload.turn}:${payload.step}:${payload.attemptId ?? (isSafeProviderRequestId(payload.reason.failure?.requestId) ?? 'none')}`
+        return handleFailureDecision(
+          payload.agent,
+          payload.turn,
+          payload.step,
+          key,
+          payload.reason.failure,
+          payload.signal,
+          next,
+        )
+      },
+      { global: true },
+    )
+  }
 
   const restoreStepDown = (session: Session): void => {
     const restore = stepDownRestores.get(session)
@@ -1354,6 +1624,8 @@ export function apply(ctx: Context, config: Config): void {
     if (snap !== undefined) ledgerStore?.enqueue(snap)
     ledger.delete(sessionId)
     inFlightCompactions.delete(sessionId)
+    guardSummaries.delete(sessionId)
+    sanitizePreviews.delete(sessionId)
     getFullPowerStore().delete(sessionId)
   }
   ctx.on('agent/disposed', ({ agent }: { agent: Agent }) => {
@@ -1367,9 +1639,9 @@ export function apply(ctx: Context, config: Config): void {
   const buildCommandDefinition = (): CommandDefinition => ({
     name: 'token-guard',
     description:
-      'Inspect token pressure, toggle Full-Power/Team modes, generate BI reports, or prune/compact (status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset)',
+      'Inspect token pressure, toggle Full-Power/Team modes, manage content guard/sanitize, generate BI reports, or prune/compact',
     input: {
-      hint: '[status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset]',
+      hint: '[status | turbo [on|off|auto|status] | team [on|off|status] | guard [status|rules|test] | sanitize [list|last [n]|apply <seq...>|bisect confirm] | report [html|json|csv] | prune | compact | reset]',
     },
     recordInput: false,
     handler: async (inv: CommandInvocation): Promise<CommandResult> => {
@@ -1470,6 +1742,135 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
 
+      if (sub === 'guard') {
+        const gSub = tokens[1] ?? 'status'
+        if (!guardActive || compiledGuard === undefined) {
+          return {
+            kind: 'error',
+            text: '[dsh-token-governor] Content guard is disabled (set contentGuard.enabled: true to enable).',
+          }
+        }
+        if (gSub === 'status' && tokens.length <= 2) {
+          const g = stats.contentGuard
+          const recent = guardSummaries.get(session.id)
+          return {
+            kind: 'success',
+            text: [
+              `[dsh-token-governor] Content Guard: ENABLED (rules=${compiledGuard.totalRules}, pii=${cgConfig.pii}, localBisect=${cgConfig.allowLocalBisect})`,
+              `- Runtime   : requestErrorObserved=${guardRuntimeState.requestErrorObserved}, replaceVerified=${guardRuntimeState.replaceVerified}, lastErrorCode=${guardRuntimeState.lastErrorCode ?? 'none'}`,
+              `- Session   : inBlock=${g?.blockedInputs ?? 0}, toolRedact=${g?.redactedResults ?? 0}, toolBlock=${g?.blockedResults ?? 0}, streamBlock=${g?.blockedRequests ?? 0}, upstreamRefusal=${g?.upstreamRefusals ?? 0}, stopRetry=${g?.retriesStopped ?? 0}, sanitized=${g?.sanitizedNodes ?? 0}, incomplete=${g?.incompleteScans ?? 0}`,
+              `- Summaries : ${recent.length} event(s) retained (zero raw text)`,
+            ].join('\n'),
+          }
+        }
+        if (gSub === 'rules' && tokens.length <= 2) {
+          return {
+            kind: 'success',
+            text: `[dsh-token-governor] Compiled rules (${compiledGuard.totalRules} total, maxWidth=${compiledGuard.maxRuleWidth}): ${describeCompiledRules(compiledGuard).join(', ')}`,
+          }
+        }
+        if (gSub === 'test' && tokens.length <= 2) {
+          const safeRes = scanText(compiledGuard, 'SYNTH_SAFE_01', createScanBudget())
+          const fakeCredSample = ['sk', 'test', 'fake', '0'.repeat(16)].join('-')
+          const credRes = scanText(compiledGuard, fakeCredSample, createScanBudget())
+          return {
+            kind: 'success',
+            text: `[dsh-token-governor] Synthetic self-check: safe=${safeRes.ok ? safeRes.action : safeRes.reason}, fakeCred=${credRes.ok ? credRes.action : credRes.reason} (zero network, zero telemetry mutation)`,
+          }
+        }
+        return {
+          kind: 'error',
+          text: '[dsh-token-governor] Invalid guard arguments. Usage: /token-guard guard [status | rules | test]',
+        }
+      }
+
+      if (sub === 'sanitize') {
+        if (!guardActive || compiledGuard === undefined) {
+          return {
+            kind: 'error',
+            text: '[dsh-token-governor] Content guard is disabled (set contentGuard.enabled: true to enable /token-guard sanitize).',
+          }
+        }
+        const sSub = tokens[1] ?? 'list'
+        if (sSub === 'list' && tokens.length <= 2) {
+          const preview = listSanitizeCandidates(session, compiledGuard, guardConfigGen, { signal: inv.signal })
+          saveSanitizePreview(session.id, preview)
+          const lines = preview.candidates.map(
+            (c) => `  #${c.surfaceIndex} seq=${c.seq} role=${c.role} replaceable=${c.replaceable} hit=${c.hitAction} units=${c.textUnits} reason=${c.reason}`,
+          )
+          return {
+            kind: 'success',
+            text: [
+              `[dsh-token-governor] Sanitize preview (visible=${preview.totalVisible}, scanned=${preview.scannedCount}, incomplete=${preview.incomplete}, ttl=60s, zero raw text):`,
+              ...(lines.length > 0 ? lines : ['  (no candidate nodes)']),
+            ].join('\n'),
+          }
+        }
+        if (sSub === 'last' && tokens.length <= 3) {
+          const rawN = tokens[2]
+          const n = rawN === undefined ? 1 : /^\d+$/u.test(rawN) ? Number.parseInt(rawN, 10) : 0
+          if (n < 1 || n > MAX_SANITIZE_CANDIDATES) {
+            return {
+              kind: 'error',
+              text: `[dsh-token-governor] Invalid count for sanitize last (expected 1-${MAX_SANITIZE_CANDIDATES}).`,
+            }
+          }
+          const preview = listSanitizeCandidates(session, compiledGuard, guardConfigGen, { lastN: n, signal: inv.signal })
+          saveSanitizePreview(session.id, preview)
+          const lines = preview.candidates.map(
+            (c) => `  #${c.surfaceIndex} seq=${c.seq} role=${c.role} replaceable=${c.replaceable} hit=${c.hitAction} units=${c.textUnits} reason=${c.reason}`,
+          )
+          return {
+            kind: 'success',
+            text: [
+              `[dsh-token-governor] Sanitize last ${n} preview (ttl=60s, zero raw text):`,
+              ...(lines.length > 0 ? lines : ['  (no tool/result nodes)']),
+            ].join('\n'),
+          }
+        }
+        if (sSub === 'apply') {
+          const argTokens = tokens.slice(2)
+          const confirmWholeReplace = argTokens.includes('confirm')
+          const seqTokens = argTokens.filter((t) => t !== 'confirm')
+          if (seqTokens.length === 0 || seqTokens.some((t) => !/^\d+$/u.test(t))) {
+            return {
+              kind: 'error',
+              text: '[dsh-token-governor] Usage: /token-guard sanitize apply <seq...> [confirm]',
+            }
+          }
+          const seqs = seqTokens.map((t) => Number.parseInt(t, 10))
+          const isBusy = inv.agent.status === 'running' || inFlightCompactions.has(session.id)
+          const outcome = applySanitizeSelection(session, sanitizePreviews.get(session.id), seqs, compiledGuard, {
+            isBusy,
+            configGen: guardConfigGen,
+            confirmWholeReplace,
+            signal: inv.signal,
+          })
+          if (outcome.ok && outcome.status === 'applied') {
+            guardRuntimeState.replaceVerified = true
+            sessionReadCache.delete(session)
+            sanitizePreviews.delete(session.id)
+            recordGuardEvent(session.id, 'sanitizedNodes', outcome.sanitizedCount, buildSafeSummary('sanitize', 'sanitized', []))
+          } else if (outcome.status === 'uncertain') {
+            guardRuntimeState.lastErrorCode = 'sanitize-uncertain'
+          }
+          return { kind: outcome.ok ? 'success' : 'error', text: `[dsh-token-governor] ${outcome.message}` }
+        }
+        if (sSub === 'bisect') {
+          const confirmed = tokens[2] === 'confirm' && tokens.length === 3
+          const res = runLocalBisect(session, sanitizePreviews.get(session.id), compiledGuard, {
+            allowLocalBisect: cgConfig.allowLocalBisect,
+            confirmed,
+            signal: inv.signal,
+          })
+          return { kind: res.ok ? 'success' : 'error', text: `[dsh-token-governor] ${res.message}` }
+        }
+        return {
+          kind: 'error',
+          text: '[dsh-token-governor] Invalid sanitize arguments. Usage: /token-guard sanitize [list | last [n] | apply <seq...> [confirm] | bisect confirm]',
+        }
+      }
+
       if (sub === 'report') {
         const fmtArg = tokens[1] ?? 'html'
         if (fmtArg !== 'html' && fmtArg !== 'json' && fmtArg !== 'csv') {
@@ -1487,6 +1888,8 @@ export function apply(ctx: Context, config: Config): void {
             ledgerPath: resolvedLedgerPath,
             liveSnapshots: ledger.snapshotAll(),
             pricing,
+            redactSessionTitles: guardActive,
+            includeContentGuard: guardActive,
           })
           const outPath = join(resolveDefaultReportDir(), `bi-report.${fmtArg}`)
           const body =
@@ -1523,6 +1926,8 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       if (sub === 'reset') {
+        sanitizePreviews.delete(session.id)
+        guardSummaries.delete(session.id)
         const fresh = ledger.reset(session.id)
         const measured = getTokenMeter(inv.agent)?.measure(session)?.totalTokens
         return {
@@ -1591,7 +1996,7 @@ export function apply(ctx: Context, config: Config): void {
 
       return {
         kind: 'error',
-        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | turbo [on|off|auto|status] | team [on|off|status] | report [html|json|csv] | prune | compact | reset]',
+        text: '[dsh-token-governor] Unknown subcommand. Usage: /token-guard [status | turbo [on|off|auto|status] | team [on|off|status] | guard [status|rules|test] | sanitize [list|last [n]|apply <seq...>|bisect confirm] | report [html|json|csv] | prune | compact | reset]',
       }
     },
   })
@@ -1606,8 +2011,6 @@ export function apply(ctx: Context, config: Config): void {
 
   // 7. Live BI Panel API: shared single-flight cache serving both Electron IPC (ctx.connection.fetch) and Web HTTP (ctx.webServer)
   const REPORT_CACHE_TTL_MS = 15_000
-  let cachedReport: { report: Awaited<ReturnType<typeof buildBiReport>>; expiresAt: number } | undefined
-  let inFlightReport: Promise<Awaited<ReturnType<typeof buildBiReport>>> | undefined
 
   const loadLiveReport = (): Promise<Awaited<ReturnType<typeof buildBiReport>>> => {
     const now = Date.now()
@@ -1615,14 +2018,19 @@ export function apply(ctx: Context, config: Config): void {
       return Promise.resolve(cachedReport.report)
     }
     if (inFlightReport !== undefined) return inFlightReport
+    const myEpoch = reportEpoch
     inFlightReport = (async () => {
       await ledgerStore?.flush()
       const report = await buildBiReport({
         ledgerPath: resolvedLedgerPath,
         liveSnapshots: ledger.snapshotAll(),
         pricing,
+        redactSessionTitles: guardActive,
+        includeContentGuard: guardActive,
       })
-      cachedReport = { report, expiresAt: Date.now() + REPORT_CACHE_TTL_MS }
+      if (myEpoch === reportEpoch) {
+        cachedReport = { report, expiresAt: Date.now() + REPORT_CACHE_TTL_MS }
+      }
       return report
     })().finally(() => {
       inFlightReport = undefined
@@ -1663,6 +2071,18 @@ export function apply(ctx: Context, config: Config): void {
           readDedupDeferred: Boolean(config.cooperateWithTokenStride && companions.tokenStride),
         },
         compactionErrors,
+        contentGuard: {
+          enabled: guardActive,
+          healthy: !guardActive || (compiledGuard !== undefined && guardRuntimeState.lastErrorCode === null),
+          rulesReady: compiledGuard !== undefined,
+          ruleCount: compiledGuard?.totalRules ?? 0,
+          requestErrorObserved: guardRuntimeState.requestErrorObserved,
+          retryOrderVerified: guardRuntimeState.retryOrderVerified,
+          replaceVerified: guardRuntimeState.replaceVerified,
+          lastErrorCode: guardRuntimeState.lastErrorCode,
+          counts: report.contentGuard ?? null,
+          asOf: report.generatedAt,
+        },
       },
       uiConfig: {
         defaultLocale: config.dashboardDefaultLocale,
@@ -1744,7 +2164,7 @@ export function apply(ctx: Context, config: Config): void {
             } catch (err) {
               logWarn(
                 ctx,
-                `dsh-token-governor: /api/dsh-token-governor failed (requestId=${requestId}): ${err instanceof Error ? err.message : String(err)}`,
+                `dsh-token-governor: /api/dsh-token-governor failed (requestId=${requestId}): ${formatSafeRouteErr(err)}`,
               )
               return toFetchResponse(errorResponseSpec(requestId))
             }
@@ -1820,7 +2240,7 @@ export function apply(ctx: Context, config: Config): void {
         } catch (err) {
           logWarn(
             ctx,
-            `dsh-token-governor: web route ${req.url ?? ''} failed (requestId=${requestId}): ${err instanceof Error ? err.message : String(err)}`,
+            `dsh-token-governor: web route ${req.url ?? ''} failed (requestId=${requestId}): ${formatSafeRouteErr(err)}`,
           )
           if (!res.headersSent) sendWebErrorResponse(res, requestId)
         }
@@ -1863,6 +2283,9 @@ export function apply(ctx: Context, config: Config): void {
     }
     ledger.clear()
     inFlightCompactions.clear()
+    guardSummaries.clear()
+    sanitizePreviews.clear()
+    handledRefusalAttempts.clear()
     toolSpillHealth.clear()
   })
 }
